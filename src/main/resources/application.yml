@@ -1,0 +1,30 @@
+server:
+  address: ${GATEWAY_BIND_ADDRESS:127.0.0.1}
+  port: ${GATEWAY_PORT:8081}
+
+spring:
+  cloud:
+    gateway:
+      server:
+        webflux:
+          predicate:
+            host:
+              include-port: false
+          routes:
+            - id: portfolio-api
+              uri: ${gateway.portfolio.base-url}
+              predicates:
+                - Host=${gateway.portfolio.host}
+                - Path=/api/**,${gateway.portfolio.admin-path-pattern}
+              filters:
+                - RemoveRequestHeader=Authorization
+
+gateway:
+  portfolio:
+    host: ${PORTFOLIO_HOST:portfolio-api.youngwon.me}
+    base-url: ${PORTFOLIO_BASE_URL:http://localhost:8080}
+    admin-path-pattern: /admin-api/**
+  auth:
+    issuer-uri: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}
+    jwk-set-uri: ${AUTH_JWK_SET_URI:${gateway.auth.issuer-uri}/oauth2/jwks}
+    audience: ${AUTH_API_AUDIENCE:portfolio-api}
