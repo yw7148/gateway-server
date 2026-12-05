@@ -7,11 +7,11 @@ Kotlin, Java 17, Spring Boot 기반의 Spring Cloud Gateway입니다. `portfolio
 | `GET /api/v1/projects`, `POST /api/v1/contacts` | Gateway에서 인증을 요구하지 않습니다. |
 | `/admin-api` 및 그 하위 경로 | 모든 메서드에 유효한 JWT 액세스 토큰과 `roles` 클레임의 `ADMIN` 값을 요구합니다. |
 
-Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보내는 모든 요청에서 `Authorization`과 클라이언트가 보낸 `X-User-Id`를 제거합니다. 관리자 요청에는 검증된 토큰의 `sub`를 UTF-8 퍼센트 인코딩해 `X-User-Id`로 전달합니다.
+Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 때는 경로를 그대로 전달하고 `Authorization`과 `X-User-Id` 헤더를 제거합니다.
 
 ## 로컬 실행
 
-1. Java 17과 로컬 Oracle DB를 준비하고 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local PORTFOLIO_ADMIN_TRUST_GATEWAY_IDENTITY=true ./gradlew bootRun`으로 실행합니다. [포트폴리오 API](https://github.com/yw7148/portfolio)
+1. Java 17과 로컬 Oracle DB를 준비하고 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`으로 실행합니다. [포트폴리오 API](https://github.com/yw7148/portfolio)
 2. 인증 서버를 `local` 프로필로 실행합니다. 관리자 액세스 토큰은 인증 서버의 Authorization Code + PKCE 흐름으로 발급합니다. [인증 서버](https://github.com/yw7148/youngwon-auth-server)
 3. 이 저장소에서 `./gradlew bootRun`을 실행합니다. 공개 경로는 인증 서버 없이도 포트폴리오 API에 연결할 수 있습니다.
 
@@ -33,12 +33,13 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보내�
 ./gradlew clean test bootJar
 ```
 
-자동화 테스트는 실제 Gateway와 테스트용 JWKS 및 포트폴리오 API로 라우팅, 관리자 인증·인가, 클라이언트가 제공한 ID 제거, 검증된 ID 전달을 확인합니다.
+자동화 테스트는 실제 Gateway와 테스트용 JWKS 및 포트폴리오 API로 라우팅, 관리자 인증·인가, 백엔드 요청의 인증 헤더 제거를 확인합니다.
 
-`ACCESS_TOKEN`에는 로컬 인증 서버에서 발급받은 관리자 액세스 토큰을 설정합니다.
+`ACCESS_TOKEN`에는 로컬 인증 서버에서 발급받은 관리자 액세스 토큰을 설정합니다. 로컬 포트폴리오 API를 직접 호출하면 토큰 없이 관리자 조회를 테스트할 수 있습니다.
 
 ```sh
 GATEWAY_URL=http://127.0.0.1:8081
+PORTFOLIO_URL=http://127.0.0.1:8080
 PORTFOLIO_HOST=portfolio-api.youngwon.me
 ADMIN_PATH=/admin-api/contacts
 
@@ -46,6 +47,7 @@ curl --fail-with-body -H "Host: $PORTFOLIO_HOST" "$GATEWAY_URL/api/v1/projects" 
 curl -i -H "Host: $PORTFOLIO_HOST" "$GATEWAY_URL$ADMIN_PATH" # 401
 curl -i -H "Host: $PORTFOLIO_HOST" -H "Authorization: Bearer $ACCESS_TOKEN" \
   "$GATEWAY_URL$ADMIN_PATH" # 200
+curl -i "$PORTFOLIO_URL$ADMIN_PATH" # 200, 로컬 포트폴리오 API
 ```
 
 ## Kubernetes 전환

@@ -18,6 +18,7 @@ spring:
                 - Path=/api/**,${gateway.portfolio.admin-path-pattern}
               filters:
                 - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=X-User-Id
 
 gateway:
   portfolio:
