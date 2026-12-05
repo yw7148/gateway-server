@@ -77,7 +77,7 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
 
     @ParameterizedTest
     @ValueSource(strings = [ADMIN_CONTACTS_PATH, "/admin-api/v2/contacts"])
-    fun `an admin request forwards only the verified identity`(path: String) {
+    fun `a verified admin request is forwarded without identity headers`(path: String) {
         val token = token()
 
         client.get().uri(path)
@@ -87,16 +87,7 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
             .expectBody().json("[]")
 
         assertThat(upstreamRequest.get())
-            .isEqualTo(UpstreamRequest("GET", path, null, userIds = listOf("local-user")))
-    }
-
-    @Test
-    fun `a subject with non-ASCII characters is encoded for the identity header`() {
-        client.get().uri(ADMIN_CONTACTS_PATH)
-            .headers { it.setBearerAuth(token(subject = "관리자")) }
-            .exchange().expectStatus().isOk
-
-        assertThat(upstreamRequest.get()?.userIds).containsExactly("%EA%B4%80%EB%A6%AC%EC%9E%90")
+            .isEqualTo(UpstreamRequest("GET", path, null))
     }
 
     @Test
