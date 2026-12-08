@@ -55,3 +55,7 @@ curl -i "$PORTFOLIO_URL$ADMIN_PATH" # 200, 로컬 포트폴리오 API
 운영에서는 `portfolio-api.youngwon.me`의 Ingress에서 `/api`와 `/admin-api`의 `Prefix` 경로를 Gateway 서비스로 연결하고, 포트폴리오 API는 `ClusterIP`로 노출합니다. 포트폴리오 Pod의 HTTP 포트에 대해 Gateway Pod에서 오는 연결만 `NetworkPolicy`로 허용하고, 클러스터에서 정책이 적용되는지 확인합니다. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
 `docker build`는 저장소의 Dockerfile로 Gateway 실행 이미지를 생성합니다. 운영 매니페스트는 [서버 GitOps 저장소](https://github.com/yw7148/server/tree/main/apps/portfolio)에서 관리합니다.
+
+## 컨테이너 릴리스
+
+버전 태그를 푸시하면 테스트 후 Docker Hub의 `yw7148/gateway-server`에 버전 태그와 `latest`를 게시합니다. GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 이미지 쓰기 권한이 있는 `DOCKERHUB_TOKEN`을 설정합니다. 이미지는 `linux/amd64`와 `linux/arm64`를 지원합니다.
