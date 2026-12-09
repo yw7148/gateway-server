@@ -60,7 +60,7 @@ class SecurityConfiguration {
     }
 
     @Bean
-    @Order(2)
+    @Order(3)
     fun publicSecurity(http: ServerHttpSecurity): SecurityWebFilterChain = http {
         securityContextRepository = NoOpServerSecurityContextRepository.getInstance()
         requestCache { requestCache = NoOpServerRequestCache.getInstance() }
@@ -73,7 +73,11 @@ class SecurityConfiguration {
         @Value("\${gateway.auth.issuer-uri}") issuer: String,
         @Value("\${gateway.auth.jwk-set-uri}") jwkSetUri: String,
         @Value("\${gateway.auth.audience}") audience: String,
-    ): ReactiveJwtDecoder = NimbusReactiveJwtDecoder.withJwkSetUri(jwkSetUri).build().apply {
+    ): ReactiveJwtDecoder = createJwtDecoder(issuer, jwkSetUri, audience)
+}
+
+internal fun createJwtDecoder(issuer: String, jwkSetUri: String, audience: String): ReactiveJwtDecoder =
+    NimbusReactiveJwtDecoder.withJwkSetUri(jwkSetUri).build().apply {
         val timestamps = JwtTimestampValidator(Duration.ZERO).apply {
             setAllowEmptyExpiryClaim(false)
         }
@@ -86,4 +90,3 @@ class SecurityConfiguration {
             },
         ))
     }
-}

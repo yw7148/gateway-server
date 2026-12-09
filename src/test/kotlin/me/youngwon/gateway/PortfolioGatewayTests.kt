@@ -151,6 +151,8 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
             .exchange().expectStatus().isNotFound
         client.get().uri("/admin-api-extra/projects").exchange().expectStatus().isNotFound
         client.get().uri("/actuator/health").exchange().expectStatus().isNotFound
+        client.get().uri("/api/summary").header(HttpHeaders.HOST, "devhub-api.youngwon.me")
+            .exchange().expectStatus().isNotFound
         assertThat(upstreamRequest.get()).isNull()
     }
 
