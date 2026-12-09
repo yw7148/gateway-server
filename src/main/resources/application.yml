@@ -25,6 +25,12 @@ gateway:
     host: ${PORTFOLIO_HOST:portfolio-api.youngwon.me}
     base-url: ${PORTFOLIO_BASE_URL:http://localhost:8080}
     admin-path-pattern: /admin-api/**
+  devhub:
+    host: ${DEVHUB_HOST:devhub-api.youngwon.me}
+    base-url: ${DEVHUB_BASE_URL:}
+    audience: ${DEVHUB_API_AUDIENCE:devhub-api}
+    owner-subject: ${DEVHUB_OWNER_SUBJECT:}
+    frontend-origin: ${DEVHUB_FRONTEND_ORIGIN:https://devhub.youngwon.me}
   auth:
     issuer-uri: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}
     jwk-set-uri: ${AUTH_JWK_SET_URI:${gateway.auth.issuer-uri}/oauth2/jwks}

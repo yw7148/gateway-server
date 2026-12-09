@@ -1,0 +1,259 @@
+package me.youngwon.gateway
+
+import com.nimbusds.jose.JOSEObjectType
+import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.crypto.RSASSASigner
+import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jose.jwk.RSAKey
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
+import com.nimbusds.jwt.JWTClaimsSet
+import com.nimbusds.jwt.SignedJWT
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.time.Instant
+import java.util.Date
+import java.util.concurrent.atomic.AtomicReference
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.http.HttpHeaders
+import org.springframework.http.HttpMethod
+import org.springframework.http.MediaType
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.reactive.server.WebTestClient
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class DevhubGatewayTests(@LocalServerPort port: Int) {
+    private val client = WebTestClient.bindToServer().baseUrl("http://127.0.0.1:$port")
+        .defaultHeader(HttpHeaders.HOST, "$DEVHUB_HOST:$port")
+        .build()
+
+    @BeforeEach
+    fun reset() {
+        devhubRequest.set(null)
+        portfolioRequest.set(null)
+    }
+
+    @Test
+    fun `anonymous summary is public and strips identity headers`() {
+        client.get().uri("/api/summary?view=short")
+            .header(HttpHeaders.ORIGIN, ORIGIN)
+            .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
+            .header("X-User-Id", OWNER)
+            .exchange().expectStatus().isOk
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+            .expectBody().json("[]")
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/summary?view=short"))
+    }
+
+    @Test
+    fun `owner can read and submit tasks with original paths and body`() {
+        val jwt = token()
+        client.get().uri("/api/tasks?limit=5")
+            .header(HttpHeaders.ORIGIN, ORIGIN).headers { it.setBearerAuth(jwt) }
+            .header("X-User-Id", "ignored")
+            .exchange().expectStatus().isOk
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/tasks?limit=5"))
+
+        val body = """{"task":"local fixture"}"""
+        client.post().uri("/api/tasks?mode=queue").header(HttpHeaders.ORIGIN, ORIGIN)
+            .headers { it.setBearerAuth(jwt) }.header("x-user-id", "ignored")
+            .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
+            .exchange().expectStatus().isAccepted
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+        assertThat(devhubRequest.get()).isEqualTo(Request("POST", "/api/tasks?mode=queue", body))
+        assertThat(portfolioRequest.get()).isNull()
+    }
+
+    @ParameterizedTest
+    @CsvSource("/api/summary,GET", "/api/tasks,GET", "/api/tasks,POST")
+    fun `allowed preflight is answered locally without a bearer token`(path: String, method: String) {
+        client.options().uri(path).header(HttpHeaders.ORIGIN, ORIGIN)
+            .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, method)
+            .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "authorization,content-type")
+            .exchange().expectStatus().isOk
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+            .expectHeader().value(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS) { assertThat(it).contains(method) }
+            .expectHeader().value(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS) { assertThat(it.lowercase()).contains("authorization", "content-type") }
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `other origins methods and requested headers cannot preflight`() {
+        for ((origin, method, headers) in listOf(
+            Triple("https://other.youngwon.me", "POST", "authorization"),
+            Triple(ORIGIN, "DELETE", "authorization"),
+            Triple(ORIGIN, "GET", "x-user-id"),
+        )) {
+            client.options().uri("/api/tasks").header(HttpHeaders.ORIGIN, origin)
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, method)
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, headers)
+                .exchange().expectStatus().isForbidden
+                .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)
+        }
+        client.get().uri("/api/summary").header(HttpHeaders.ORIGIN, "https://other.youngwon.me")
+            .exchange().expectStatus().isForbidden
+            .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `missing or invalid bearer tokens return 401 with CORS`() {
+        val tokens = listOf(null, token(audience = "portfolio-api"), token(issuer = "$issuer/other"),
+            token(expiry = Instant.now().minusSeconds(3)), token(expiry = null), token(subject = null),
+            token(key = RSAKeyGenerator(2048).keyID(signingKey.keyID).generate()))
+        for (jwt in tokens) {
+            client.get().uri("/api/tasks").header(HttpHeaders.ORIGIN, ORIGIN)
+                .headers { if (jwt != null) it.setBearerAuth(jwt) }
+                .exchange().expectStatus().isUnauthorized
+                .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+        }
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `a valid non-owner is forbidden even with an admin role`() {
+        client.get().uri("/api/tasks").header(HttpHeaders.ORIGIN, ORIGIN)
+            .headers { it.setBearerAuth(token(subject = "google:other", roles = listOf("ADMIN"))) }
+            .header("X-User-Id", OWNER)
+            .exchange().expectStatus().isForbidden
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @ParameterizedTest
+    @CsvSource("POST,/api/summary", "PUT,/api/tasks", "GET,/api/tasks/", "GET,/api/unknown", "GET,/admin-api/contacts")
+    fun `unlisted requests never reach Devhub`(method: String, path: String) {
+        client.method(HttpMethod.valueOf(method)).uri(path)
+            .headers { it.setBearerAuth(token()) }
+            .exchange().expectStatus().is4xxClientError
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `an unrelated host never reaches Devhub`() {
+        client.get().uri("/api/summary").header(HttpHeaders.HOST, "other.youngwon.me")
+            .exchange().expectStatus().isNotFound
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `enabled Devhub keeps Portfolio audience and ADMIN checks independent`() {
+        client.get().uri("/api/v1/projects").header(HttpHeaders.HOST, PORTFOLIO_HOST)
+            .exchange().expectStatus().isOk
+        assertThat(portfolioRequest.get()).isEqualTo(Request("GET", "/api/v1/projects"))
+        portfolioRequest.set(null)
+
+        val path = "/admin-api/contacts"
+        client.get().uri(path).header(HttpHeaders.HOST, PORTFOLIO_HOST)
+            .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
+            .exchange().expectStatus().isUnauthorized
+        client.get().uri(path).header(HttpHeaders.HOST, PORTFOLIO_HOST)
+            .headers { it.setBearerAuth(token(audience = "portfolio-api")) }
+            .exchange().expectStatus().isForbidden
+        assertThat(portfolioRequest.get()).isNull()
+        client.get().uri(path).header(HttpHeaders.HOST, PORTFOLIO_HOST)
+            .headers { it.setBearerAuth(token(audience = "portfolio-api", roles = listOf("ADMIN"))) }
+            .exchange().expectStatus().isOk
+        assertThat(portfolioRequest.get()).isEqualTo(Request("GET", path))
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    private fun token(
+        subject: String? = OWNER,
+        audience: String = "devhub-api",
+        issuer: String = Companion.issuer,
+        expiry: Instant? = Instant.now().plusSeconds(300),
+        roles: List<String> = listOf("USER"),
+        key: RSAKey = signingKey,
+    ): String {
+        val claims = JWTClaimsSet.Builder().subject(subject).issuer(issuer).audience(audience)
+            .expirationTime(expiry?.let(Date::from)).claim("roles", roles).build()
+        val header = JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.keyID).type(JOSEObjectType.JWT).build()
+        return SignedJWT(header, claims).apply { sign(RSASSASigner(key)) }.serialize()
+    }
+
+    private data class Request(
+        val method: String, val path: String, val body: String = "",
+        val authorization: String? = null, val userIds: List<String> = emptyList(),
+    )
+
+    companion object {
+        private const val DEVHUB_HOST = "devhub-api.youngwon.me"
+        private const val PORTFOLIO_HOST = "portfolio-api.youngwon.me"
+        private const val OWNER = "google:fixture-owner"
+        private const val ORIGIN = "https://devhub.youngwon.me"
+        private val signingKey = RSAKeyGenerator(2048).keyID("devhub-fixture").generate()
+        private val devhubRequest = AtomicReference<Request?>()
+        private val portfolioRequest = AtomicReference<Request?>()
+        private val portfolio = fixture(portfolioRequest, true)
+        private val devhub = fixture(devhubRequest, false)
+        private val issuer = "http://127.0.0.1:${portfolio.address.port}"
+
+        @JvmStatic
+        @DynamicPropertySource
+        fun configure(registry: DynamicPropertyRegistry) {
+            registry.add("gateway.auth.issuer-uri") { issuer }
+            registry.add("gateway.portfolio.base-url") { issuer }
+            registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
+            registry.add("gateway.devhub.owner-subject") { OWNER }
+        }
+
+        @JvmStatic
+        @AfterAll
+        fun stopFixtures() {
+            devhub.stop(0)
+            portfolio.stop(0)
+        }
+
+        private fun fixture(request: AtomicReference<Request?>, jwks: Boolean): HttpServer =
+            HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+                if (jwks) createContext("/oauth2/jwks") { exchange -> exchange.respond(200, JWKSet(signingKey.toPublicJWK()).toString()) }
+                createContext("/") { exchange ->
+                    request.set(Request(exchange.requestMethod, exchange.requestURI.toString(),
+                        exchange.requestBody.bufferedReader().use { it.readText() },
+                        exchange.requestHeaders.getFirst(HttpHeaders.AUTHORIZATION),
+                        exchange.requestHeaders.get("X-User-Id").orEmpty()))
+                    exchange.respond(if (exchange.requestMethod == "POST") 202 else 200, "[]")
+                }
+                start()
+            }
+
+        private fun HttpExchange.respond(status: Int, body: String) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            responseHeaders.set(HttpHeaders.CONTENT_TYPE, "application/json")
+            sendResponseHeaders(status, bytes.size.toLong())
+            responseBody.use { it.write(bytes) }
+        }
+    }
+}
+
+class DevhubConfigurationTests {
+    @Test
+    fun `enabled configuration rejects a missing owner and ambiguous portfolio settings`() {
+        fun config(
+            owner: String = "google:fixture-owner",
+            host: String = "devhub-api.youngwon.me",
+            audience: String = "devhub-api",
+            url: String = "http://localhost:8080",
+            portfolioHost: String = "portfolio-api.youngwon.me",
+        ) = DevhubConfiguration(host, url, audience, owner, "https://devhub.youngwon.me", portfolioHost, "portfolio-api")
+
+        assertThatThrownBy { config(owner = "") }.hasMessageContaining("DEVHUB_OWNER_SUBJECT")
+        assertThatThrownBy { config(owner = "fixture-owner") }.hasMessageContaining("DEVHUB_OWNER_SUBJECT")
+        assertThatThrownBy { config(host = "portfolio-api.youngwon.me") }.hasMessageContaining("DEVHUB_HOST")
+        assertThatThrownBy { config(portfolioHost = "*.youngwon.me") }.hasMessageContaining("DEVHUB_HOST")
+        assertThatThrownBy { config(audience = "portfolio-api") }.hasMessageContaining("DEVHUB_API_AUDIENCE")
+        assertThatThrownBy { config(url = "http://localhost:8080/api") }.hasMessageContaining("DEVHUB_BASE_URL")
+    }
+}
