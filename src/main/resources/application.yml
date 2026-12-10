@@ -29,7 +29,6 @@ gateway:
     host: ${DEVHUB_HOST:devhub-api.youngwon.me}
     base-url: ${DEVHUB_BASE_URL:}
     audience: ${DEVHUB_API_AUDIENCE:devhub-api}
-    owner-subject: ${DEVHUB_OWNER_SUBJECT:}
     frontend-origin: ${DEVHUB_FRONTEND_ORIGIN:https://devhub.youngwon.me}
   auth:
     issuer-uri: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}

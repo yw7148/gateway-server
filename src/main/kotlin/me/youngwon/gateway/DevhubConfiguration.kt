@@ -9,14 +9,12 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
-import org.springframework.security.authorization.AuthorizationDecision
-import org.springframework.security.authorization.AuthorizationResult
-import org.springframework.security.authorization.ReactiveAuthorizationManager
 import org.springframework.security.config.web.server.ServerHttpSecurity
-import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter
+import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter
+import org.springframework.security.oauth2.server.resource.authentication.ReactiveJwtAuthenticationConverterAdapter
 import org.springframework.security.oauth2.server.resource.web.server.authentication.ServerBearerTokenAuthenticationConverter
 import org.springframework.security.web.server.SecurityWebFilterChain
-import org.springframework.security.web.server.authorization.AuthorizationContext
 import org.springframework.security.web.server.context.NoOpServerSecurityContextRepository
 import org.springframework.security.web.server.savedrequest.NoOpServerRequestCache
 import org.springframework.security.web.server.util.matcher.ServerWebExchangeMatcher
@@ -31,7 +29,6 @@ class DevhubConfiguration(
     @param:Value("\${gateway.devhub.host}") private val host: String,
     @Value("\${gateway.devhub.base-url}") baseUrl: String,
     @param:Value("\${gateway.devhub.audience}") private val audience: String,
-    @param:Value("\${gateway.devhub.owner-subject}") private val owner: String,
     @param:Value("\${gateway.devhub.frontend-origin}") private val frontendOrigin: String,
     @Value("\${gateway.portfolio.host}") portfolioHost: String,
     @Value("\${gateway.auth.audience}") portfolioAudience: String,
@@ -47,10 +44,6 @@ class DevhubConfiguration(
             require(audience.isNotBlank() && audience != portfolioAudience) {
                 "DEVHUB_API_AUDIENCE must differ from the Portfolio audience."
             }
-            val googleSubject = owner.removePrefix("google:")
-            require(owner.startsWith("google:") && googleSubject.length in 1..255 && googleSubject.all { it.code in 33..126 }) {
-                "DEVHUB_OWNER_SUBJECT must be a nonblank google:<Google sub> when Devhub is enabled."
-            }
             originUri("DEVHUB_FRONTEND_ORIGIN", frontendOrigin)
         }
     }
@@ -60,7 +53,7 @@ class DevhubConfiguration(
         val routes = builder.routes()
         val target = upstream ?: return routes.build()
         return routes.route("devhub-api") { route ->
-            route.predicate { exchange -> matchesHost(exchange) && (isSummary(exchange) || isTask(exchange)) }
+            route.predicate { exchange -> matchesHost(exchange) && (isHealth(exchange) || isProtected(exchange)) }
                 .filters { filters ->
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
@@ -81,9 +74,12 @@ class DevhubConfiguration(
         if (upstream == null) return http.build()
 
         val bearerTokens = ServerBearerTokenAuthenticationConverter()
-        val ownerAccess = ReactiveAuthorizationManager<AuthorizationContext> { authentication, _ ->
-            authentication.map<AuthorizationResult> { AuthorizationDecision(it is JwtAuthenticationToken && it.token.subject == owner) }
-                .defaultIfEmpty(AuthorizationDecision(false))
+        val authorities = JwtGrantedAuthoritiesConverter().apply {
+            setAuthoritiesClaimName("roles")
+            setAuthorityPrefix("ROLE_")
+        }
+        val authentication = JwtAuthenticationConverter().apply {
+            setJwtGrantedAuthoritiesConverter(authorities)
         }
 
         return http
@@ -92,15 +88,18 @@ class DevhubConfiguration(
             .csrf { it.disable() }
             .cors { it.configurationSource(::corsConfiguration) }
             .authorizeExchange { exchanges ->
-                exchanges.matchers(matcher(::isSummary)).permitAll()
-                    .matchers(matcher(::isTask)).access(ownerAccess)
+                exchanges.matchers(matcher(::isHealth)).permitAll()
+                    .matchers(matcher(::isProtected)).hasRole("ADMIN")
                     .anyExchange().denyAll()
             }
             .oauth2ResourceServer { server ->
                 server.bearerTokenConverter { exchange ->
-                    if (isTask(exchange)) bearerTokens.convert(exchange) else Mono.empty()
+                    if (isProtected(exchange)) bearerTokens.convert(exchange) else Mono.empty()
                 }
-                server.jwt { it.jwtDecoder(createJwtDecoder(issuer, jwkSetUri, audience)) }
+                server.jwt {
+                    it.jwtDecoder(createJwtDecoder(issuer, jwkSetUri, audience))
+                    it.jwtAuthenticationConverter(ReactiveJwtAuthenticationConverterAdapter(authentication))
+                }
             }
             .build()
     }
@@ -108,12 +107,18 @@ class DevhubConfiguration(
     private fun matchesHost(exchange: ServerWebExchange): Boolean =
         exchange.request.headers.host?.hostString.equals(host, ignoreCase = true)
 
+    private fun isHealth(exchange: ServerWebExchange): Boolean =
+        exchange.request.uri.rawPath == "/healthz" && exchange.request.method == HttpMethod.GET
+
     private fun isSummary(exchange: ServerWebExchange): Boolean =
         exchange.request.uri.rawPath == SUMMARY && exchange.request.method == HttpMethod.GET
 
     private fun isTask(exchange: ServerWebExchange): Boolean =
         exchange.request.uri.rawPath == TASKS &&
             (exchange.request.method == HttpMethod.GET || exchange.request.method == HttpMethod.POST)
+
+    private fun isProtected(exchange: ServerWebExchange): Boolean =
+        isSummary(exchange) || isTask(exchange)
 
     private fun corsConfiguration(exchange: ServerWebExchange): CorsConfiguration? {
         val methods = when (exchange.request.uri.rawPath) {

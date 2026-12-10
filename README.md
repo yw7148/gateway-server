@@ -11,34 +11,33 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 �
 
 ## Devhub
 
-`devhub-api.youngwon.me`는 허용된 세 요청만 Devhub의 사설 HTTP(S) origin으로 전달합니다.
+`devhub-api.youngwon.me`는 허용된 네 요청만 Devhub의 사설 HTTP(S) origin으로 전달합니다.
 
 | 요청 | Gateway 권한 검사 |
 | --- | --- |
-| `GET /api/summary` | 공개 |
-| `GET /api/tasks`, `POST /api/tasks` | 신뢰 issuer의 유효한 JWT, Devhub audience, 설정된 소유자 `sub` 일치 |
+| `GET /healthz` | 공개 (상태 코드만) |
+| `GET /api/summary` | 유효한 Devhub JWT의 `roles` 배열에 `ADMIN` 필요 |
+| `GET /api/tasks`, `POST /api/tasks` | 신뢰 issuer의 유효한 JWT, Devhub audience, `roles` 배열에 `ADMIN` 필요 |
 
-유효하지 않거나 누락된 액세스 토큰에는 `401`, 유효한 비소유자 토큰에는 `403`을 반환합니다. 승인된 요청의 경로, 쿼리, 메서드, 본문을 유지하며 `Authorization` 및 `X-User-Id`를 제거합니다. 허용된 프론트 오리진의 실제 응답과 인증 없는 preflight에 CORS를 적용합니다. 허용 헤더는 `Authorization`, `Content-Type`입니다.
+유효하지 않거나 누락된 액세스 토큰에는 `401`, 유효한 비관리자 토큰에는 `403`을 반환합니다. 승인된 요청의 경로, 쿼리, 메서드, 본문을 유지하며 `Authorization` 및 `X-User-Id`를 제거합니다. 허용된 프론트 오리진의 실제 응답과 인증 없는 preflight에 CORS를 적용합니다. 허용 헤더는 `Authorization`, `Content-Type`입니다.
 
 | 환경 변수 | 기본값 |
 | --- | --- |
 | `DEVHUB_BASE_URL` | 미설정 (Devhub 전체 비활성) |
-| `DEVHUB_OWNER_SUBJECT` | 활성화 시 필수, `google:<Google sub>` |
 | `DEVHUB_HOST` | `devhub-api.youngwon.me` |
 | `DEVHUB_API_AUDIENCE` | `devhub-api` |
 | `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
 
-`DEVHUB_BASE_URL`에는 신뢰하는 사설 서비스 또는 로컬 프록시의 origin을 설정합니다. 경로, 쿼리, 인증정보가 포함된 URL은 기동 오류로 처리하며, 활성화 시 Devhub 호스트와 audience는 Portfolio 설정과 구별해야 합니다. 인증 서버는 공용 `AUTH_ISSUER_URI`, `AUTH_JWK_SET_URI`를 사용합니다. 소유자 식별자는 Auth Server가 발급하는 `sub` 전체이며, Google 이메일이나 Portfolio 관리자 권한으로 추론하지 않습니다.
+`DEVHUB_BASE_URL`에는 신뢰하는 사설 서비스 또는 로컬 프록시의 origin을 설정합니다. 경로, 쿼리, 인증정보가 포함된 URL은 기동 오류로 처리하며, 활성화 시 Devhub 호스트와 audience는 Portfolio 설정과 구별해야 합니다. 인증 서버는 공용 `AUTH_ISSUER_URI`, `AUTH_JWK_SET_URI`를 사용합니다. 관리자 권한은 Auth Server가 서명한 Devhub access token의 `roles` 배열에서만 확인합니다. 기존 소유자 설정은 더 이상 필요하지 않습니다.
 
-로컬에서는 지정된 테스트 업스트림과 issuer를 실행한 뒤 예를 들어 다음처럼 Gateway를 시작합니다. 아래 subject는 테스트 계정 예시입니다.
+로컬에서는 지정된 테스트 업스트림과 issuer를 실행한 뒤 예를 들어 다음처럼 Gateway를 시작합니다.
 
 ```sh
 DEVHUB_BASE_URL=http://127.0.0.1:8082 \
-DEVHUB_OWNER_SUBJECT=google:fixture-owner \
 ./gradlew bootRun
 ```
 
-운영에서는 Ingress에서 Devhub 호스트의 `/api` Prefix를 Gateway에 연결합니다. 홈서버의 Devhub API 포트는 승인된 Gateway 사설 연결에만 허용하고, 실제 출발지 기준의 연결 검증이 완료된 뒤 운영 인증 전환을 합니다.
+운영에서는 홈서버 Cloudflare Tunnel에서 Devhub 호스트를 Gateway에 연결합니다. Gateway readiness는 `GET /healthz`를 사용하며, 이전 Auth Server 버전은 Devhub 토큰에 관리자 역할을 발급하지 않으므로 Auth Server를 먼저 갱신해야 합니다. 홈서버의 Devhub API 포트는 승인된 Gateway 사설 연결에만 허용하고, 실제 출발지 기준의 연결 검증이 완료된 뒤 운영 인증 전환을 합니다.
 
 ## 로컬 실행
 
