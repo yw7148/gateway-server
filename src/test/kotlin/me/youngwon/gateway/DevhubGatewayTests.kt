@@ -80,8 +80,36 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         assertThat(portfolioRequest.get()).isNull()
     }
 
+    @Test
+    fun `public notes are anonymous with no-store and no forwarded identity`() {
+        client.get().uri("/api/public/notes")
+            .header(HttpHeaders.ORIGIN, ORIGIN)
+            .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
+            .header("X-User-Id", OWNER)
+            .exchange().expectStatus().isOk
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+            .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+            .expectBody().json("[]")
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/public/notes"))
+    }
+
     @ParameterizedTest
-    @CsvSource("/api/summary,GET", "/api/tasks,GET", "/api/tasks,POST")
+    @CsvSource("GET,/api/notes", "POST,/api/notes", "PUT,/api/notes/42", "DELETE,/api/notes/42",
+        "PUT,/api/notes/42/publication", "DELETE,/api/notes/42/publication",
+        "PUT,/api/tasks/42/publication", "DELETE,/api/tasks/42/publication")
+    fun `admin can access new note routes with no forwarded identity`(method: String, path: String) {
+        client.method(HttpMethod.valueOf(method)).uri(path)
+            .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
+            .header("X-User-Id", OWNER)
+            .exchange().expectStatus().is2xxSuccessful
+        assertThat(devhubRequest.get()).isEqualTo(Request(method, path))
+    }
+
+    @ParameterizedTest
+    @CsvSource("/api/summary,GET", "/api/tasks,GET", "/api/tasks,POST",
+        "/api/public/notes,GET", "/api/notes,POST", "/api/notes/42,PUT", "/api/notes/42,DELETE",
+        "/api/tasks/42/publication,PUT", "/api/tasks/42/publication,DELETE",
+        "/api/notes/42/publication,PUT", "/api/notes/42/publication,DELETE")
     fun `allowed preflight is answered locally without a bearer token`(path: String, method: String) {
         client.options().uri(path).header(HttpHeaders.ORIGIN, ORIGIN)
             .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, method)
@@ -127,7 +155,10 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @ParameterizedTest
-    @CsvSource("GET,/api/summary", "GET,/api/tasks", "POST,/api/tasks")
+    @CsvSource("GET,/api/summary", "GET,/api/tasks", "POST,/api/tasks",
+        "GET,/api/notes", "HEAD,/api/notes", "POST,/api/notes", "PUT,/api/notes/42", "DELETE,/api/notes/42",
+        "PUT,/api/notes/42/publication", "DELETE,/api/notes/42/publication",
+        "PUT,/api/tasks/42/publication", "DELETE,/api/tasks/42/publication")
     fun `direct API requests require a token with central admin role`(method: String, path: String) {
         client.method(HttpMethod.valueOf(method)).uri(path)
             .exchange().expectStatus().isUnauthorized
@@ -141,7 +172,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @ParameterizedTest
-    @CsvSource("POST,/api/summary", "PUT,/api/tasks", "GET,/api/tasks/", "GET,/api/tasks/42", "GET,/api/conversations", "GET,/api/conversations/42", "GET,/api/stream", "GET,/api/unknown", "GET,/admin-api/contacts")
+    @CsvSource("POST,/api/summary", "PUT,/api/tasks", "GET,/api/tasks/", "GET,/api/tasks/42", "GET,/api/conversations", "GET,/api/conversations/42", "GET,/api/stream", "GET,/api/unknown", "GET,/admin-api/contacts",
+        "POST,/api/public/notes", "GET,/api/public/notes/42", "GET,/api/notes/42", "GET,/api/tasks/42/publication")
     fun `unlisted requests never reach Devhub`(method: String, path: String) {
         client.method(HttpMethod.valueOf(method)).uri(path)
             .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
@@ -245,6 +277,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         private fun HttpExchange.respond(status: Int, body: String) {
             val bytes = body.toByteArray(Charsets.UTF_8)
             responseHeaders.set(HttpHeaders.CONTENT_TYPE, "application/json")
+            responseHeaders.set(HttpHeaders.CACHE_CONTROL, "no-store")
             sendResponseHeaders(status, bytes.size.toLong())
             responseBody.use { it.write(bytes) }
         }

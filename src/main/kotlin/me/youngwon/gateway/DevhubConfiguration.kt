@@ -53,7 +53,7 @@ class DevhubConfiguration(
         val routes = builder.routes()
         val target = upstream ?: return routes.build()
         return routes.route("devhub-api") { route ->
-            route.predicate { exchange -> matchesHost(exchange) && (isHealth(exchange) || isProtected(exchange)) }
+            route.predicate { exchange -> matchesHost(exchange) && (isHealth(exchange) || isPublic(exchange) || isProtected(exchange)) }
                 .filters { filters ->
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
@@ -88,7 +88,7 @@ class DevhubConfiguration(
             .csrf { it.disable() }
             .cors { it.configurationSource(::corsConfiguration) }
             .authorizeExchange { exchanges ->
-                exchanges.matchers(matcher(::isHealth)).permitAll()
+                exchanges.matchers(matcher { isHealth(it) || isPublic(it) }).permitAll()
                     .matchers(matcher(::isProtected)).hasRole("ADMIN")
                     .anyExchange().denyAll()
             }
@@ -110,22 +110,25 @@ class DevhubConfiguration(
     private fun isHealth(exchange: ServerWebExchange): Boolean =
         exchange.request.uri.rawPath == "/healthz" && exchange.request.method == HttpMethod.GET
 
-    private fun isSummary(exchange: ServerWebExchange): Boolean =
-        exchange.request.uri.rawPath == SUMMARY && exchange.request.method == HttpMethod.GET
-
-    private fun isTask(exchange: ServerWebExchange): Boolean =
-        exchange.request.uri.rawPath == TASKS &&
-            (exchange.request.method == HttpMethod.GET || exchange.request.method == HttpMethod.POST)
+    private fun isPublic(exchange: ServerWebExchange): Boolean =
+        exchange.request.uri.rawPath == PUBLIC_NOTES &&
+            exchange.request.method.name() in listOf("GET", "HEAD")
 
     private fun isProtected(exchange: ServerWebExchange): Boolean =
-        isSummary(exchange) || isTask(exchange)
+        exchange.request.uri.rawPath != PUBLIC_NOTES &&
+            exchange.request.method.name() in allowedMethods(exchange.request.uri.rawPath).orEmpty()
+
+    private fun allowedMethods(path: String): List<String>? = when {
+        path == SUMMARY -> listOf("GET")
+        path == TASKS -> listOf("GET", "POST")
+        path == NOTES -> listOf("GET", "HEAD", "POST")
+        path == PUBLIC_NOTES -> listOf("GET", "HEAD")
+        NOTE.matches(path) || PUBLICATION.matches(path) -> listOf("PUT", "DELETE")
+        else -> null
+    }
 
     private fun corsConfiguration(exchange: ServerWebExchange): CorsConfiguration? {
-        val methods = when (exchange.request.uri.rawPath) {
-            SUMMARY -> listOf("GET")
-            TASKS -> listOf("GET", "POST")
-            else -> return null
-        }
+        val methods = allowedMethods(exchange.request.uri.rawPath) ?: return null
         return CorsConfiguration().apply {
             allowedOrigins = listOf(frontendOrigin)
             allowedMethods = methods
@@ -148,5 +151,9 @@ class DevhubConfiguration(
     private companion object {
         const val SUMMARY = "/api/summary"
         const val TASKS = "/api/tasks"
+        const val NOTES = "/api/notes"
+        const val PUBLIC_NOTES = "/api/public/notes"
+        val NOTE = Regex("/api/notes/[1-9][0-9]{0,18}")
+        val PUBLICATION = Regex("/api/(tasks|notes)/[1-9][0-9]{0,18}/publication")
     }
 }

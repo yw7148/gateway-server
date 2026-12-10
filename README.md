@@ -11,15 +11,19 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 �
 
 ## Devhub
 
-`devhub-api.youngwon.me`는 허용된 네 요청만 Devhub의 사설 HTTP(S) origin으로 전달합니다.
+`devhub-api.youngwon.me`는 아래 허용 목록의 요청만 Devhub의 사설 HTTP(S) origin으로 전달합니다.
 
 | 요청 | Gateway 권한 검사 |
 | --- | --- |
 | `GET /healthz` | 공개 (상태 코드만) |
 | `GET /api/summary` | 유효한 Devhub JWT의 `roles` 배열에 `ADMIN` 필요 |
 | `GET /api/tasks`, `POST /api/tasks` | 신뢰 issuer의 유효한 JWT, Devhub audience, `roles` 배열에 `ADMIN` 필요 |
+| `GET /api/public/notes`, `HEAD /api/public/notes` | 공개 (게시된 공개 메모만) |
+| `GET /api/notes`, `HEAD /api/notes`, `POST /api/notes` | ADMIN |
+| `PUT /api/notes/{id}`, `DELETE /api/notes/{id}` | ADMIN |
+| `PUT /api/{tasks 또는 notes}/{id}/publication`, `DELETE /api/{tasks 또는 notes}/{id}/publication` | ADMIN |
 
-유효하지 않거나 누락된 액세스 토큰에는 `401`, 유효한 비관리자 토큰에는 `403`을 반환합니다. 승인된 요청의 경로, 쿼리, 메서드, 본문을 유지하며 `Authorization` 및 `X-User-Id`를 제거합니다. 허용된 프론트 오리진의 실제 응답과 인증 없는 preflight에 CORS를 적용합니다. 허용 헤더는 `Authorization`, `Content-Type`입니다.
+유효하지 않거나 누락된 액세스 토큰에는 `401`, 유효한 비관리자 토큰에는 `403`을 반환합니다. 승인된 요청의 경로, 쿼리, 메서드, 본문을 유지하며 `Authorization` 및 `X-User-Id`를 제거합니다. 허용된 프론트 오리진의 실제 응답과 인증 없는 preflight에 CORS를 적용합니다. 허용 헤더는 `Authorization`, `Content-Type`입니다. 공개 목록은 정확한 경로의 GET/HEAD만 익명 허용합니다. Devhub API가 응답하는 `Cache-Control: no-store`를 전달하며 중간 캐시에서 별도로 캐시하지 않아야 합니다.
 
 | 환경 변수 | 기본값 |
 | --- | --- |
