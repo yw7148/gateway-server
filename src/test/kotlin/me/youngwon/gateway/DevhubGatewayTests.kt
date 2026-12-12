@@ -94,9 +94,9 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @Test
-    fun `workshop methods are private and preflight uses the same allowlist`() {
+    fun `workshop and interview methods are private and preflight uses the same allowlist`() {
         val id = "58d470e1-275d-4c3d-a78f-103c43f651f4"
-        val methods = mapOf(
+        val methods = listOf(
             "/api/workshop" to HttpMethod.GET,
             "/api/workshop/settings" to HttpMethod.PUT,
             "/api/workshop/notes/9223372036854775807" to HttpMethod.GET,
@@ -105,6 +105,13 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             "/api/workshop/scrums" to HttpMethod.POST,
             "/api/workshop/scrums/$id/items/42/decision" to HttpMethod.PUT,
             "/api/workshop/jobs/$id/retry" to HttpMethod.POST,
+            "/api/interviews/notes/9223372036854775807" to HttpMethod.GET,
+            "/api/interviews/notes/42" to HttpMethod.HEAD,
+            "/api/interviews/notes/42" to HttpMethod.POST,
+            "/api/interviews/notes/42/$id/answers" to HttpMethod.POST,
+            "/api/interviews/notes/42/$id/retry" to HttpMethod.POST,
+            "/api/interviews/notes/42/$id/draft" to HttpMethod.PUT,
+            "/api/interviews/notes/42/$id/state" to HttpMethod.PUT,
         )
         for ((path, method) in methods) {
             devhubRequest.set(null)
@@ -207,7 +214,10 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         "POST,/api/public/notes", "GET,/api/public/notes/42", "GET,/api/notes/42", "GET,/api/tasks/42/publication",
         "POST,/api/workshop", "GET,/api/workshop/scrums", "GET,/api/workshop/notes/00042",
         "DELETE,/api/workshop/settings", "PUT,/api/workshop/scrums/no-uuid/items/42/decision",
-        "GET,/api/workshop/notes/42/read", "POST,/api/workshop/jobs/no-uuid/retry", "GET,/api/public/workshop")
+        "GET,/api/workshop/notes/42/read", "POST,/api/workshop/jobs/no-uuid/retry", "GET,/api/public/workshop",
+        "GET,/api/public/interviews/notes/42", "DELETE,/api/interviews/notes/42", "GET,/api/interviews/notes/01",
+        "POST,/api/interviews/notes/42/no-uuid/answers", "GET,/api/interviews/notes/42/58d470e1-275d-4c3d-a78f-103c43f651f4/answers",
+        "POST,/api/interviews/notes/42/58d470e1-275d-4c3d-a78f-103c43f651f4/draft")
     fun `unlisted requests never reach Devhub`(method: String, path: String) {
         client.method(HttpMethod.valueOf(method)).uri(path)
             .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
