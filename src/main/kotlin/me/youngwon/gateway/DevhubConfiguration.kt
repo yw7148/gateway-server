@@ -126,6 +126,9 @@ class DevhubConfiguration(
         path == WORKSHOP || WORKSHOP_THREAD.matches(path) -> listOf("GET", "HEAD")
         path == "$WORKSHOP/settings" || WORKSHOP_READ.matches(path) || WORKSHOP_DECISION.matches(path) -> listOf("PUT")
         path == "$WORKSHOP/scrums" || WORKSHOP_MESSAGES.matches(path) || WORKSHOP_RETRY.matches(path) -> listOf("POST")
+        INTERVIEW_NOTE.matches(path) -> listOf("GET", "HEAD", "POST")
+        INTERVIEW_POST.matches(path) -> listOf("POST")
+        INTERVIEW_PUT.matches(path) -> listOf("PUT")
         NOTE.matches(path) || PUBLICATION.matches(path) -> listOf("PUT", "DELETE")
         else -> null
     }
@@ -164,6 +167,10 @@ class DevhubConfiguration(
         val WORKSHOP_READ = Regex("$WORKSHOP/notes/$ID/read")
         val WORKSHOP_DECISION = Regex("$WORKSHOP/scrums/$UUID/items/$ID/decision")
         val WORKSHOP_RETRY = Regex("$WORKSHOP/jobs/$UUID/retry")
+        const val INTERVIEW = "/api/interviews/notes/$ID"
+        val INTERVIEW_NOTE = Regex(INTERVIEW)
+        val INTERVIEW_POST = Regex("$INTERVIEW/$UUID/(answers|retry)")
+        val INTERVIEW_PUT = Regex("$INTERVIEW/$UUID/(draft|state)")
         val NOTE = Regex("/api/notes/[1-9][0-9]{0,18}")
         val PUBLICATION = Regex("/api/(tasks|notes)/[1-9][0-9]{0,18}/publication")
     }
