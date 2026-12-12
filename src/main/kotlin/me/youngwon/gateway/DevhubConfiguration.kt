@@ -123,6 +123,9 @@ class DevhubConfiguration(
         path == TASKS -> listOf("GET", "POST")
         path == NOTES -> listOf("GET", "HEAD", "POST")
         path == PUBLIC_NOTES -> listOf("GET", "HEAD")
+        path == WORKSHOP || WORKSHOP_THREAD.matches(path) -> listOf("GET", "HEAD")
+        path == "$WORKSHOP/settings" || WORKSHOP_READ.matches(path) || WORKSHOP_DECISION.matches(path) -> listOf("PUT")
+        path == "$WORKSHOP/scrums" || WORKSHOP_MESSAGES.matches(path) || WORKSHOP_RETRY.matches(path) -> listOf("POST")
         NOTE.matches(path) || PUBLICATION.matches(path) -> listOf("PUT", "DELETE")
         else -> null
     }
@@ -153,6 +156,14 @@ class DevhubConfiguration(
         const val TASKS = "/api/tasks"
         const val NOTES = "/api/notes"
         const val PUBLIC_NOTES = "/api/public/notes"
+        const val WORKSHOP = "/api/workshop"
+        const val ID = "[1-9][0-9]{0,18}"
+        const val UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        val WORKSHOP_THREAD = Regex("$WORKSHOP/notes/$ID")
+        val WORKSHOP_MESSAGES = Regex("$WORKSHOP/notes/$ID/messages")
+        val WORKSHOP_READ = Regex("$WORKSHOP/notes/$ID/read")
+        val WORKSHOP_DECISION = Regex("$WORKSHOP/scrums/$UUID/items/$ID/decision")
+        val WORKSHOP_RETRY = Regex("$WORKSHOP/jobs/$UUID/retry")
         val NOTE = Regex("/api/notes/[1-9][0-9]{0,18}")
         val PUBLICATION = Regex("/api/(tasks|notes)/[1-9][0-9]{0,18}/publication")
     }

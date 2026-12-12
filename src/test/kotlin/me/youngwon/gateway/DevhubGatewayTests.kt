@@ -93,6 +93,37 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/public/notes"))
     }
 
+    @Test
+    fun `workshop methods are private and preflight uses the same allowlist`() {
+        val id = "58d470e1-275d-4c3d-a78f-103c43f651f4"
+        val methods = mapOf(
+            "/api/workshop" to HttpMethod.GET,
+            "/api/workshop/settings" to HttpMethod.PUT,
+            "/api/workshop/notes/9223372036854775807" to HttpMethod.GET,
+            "/api/workshop/notes/42/messages" to HttpMethod.POST,
+            "/api/workshop/notes/42/read" to HttpMethod.PUT,
+            "/api/workshop/scrums" to HttpMethod.POST,
+            "/api/workshop/scrums/$id/items/42/decision" to HttpMethod.PUT,
+            "/api/workshop/jobs/$id/retry" to HttpMethod.POST,
+        )
+        for ((path, method) in methods) {
+            devhubRequest.set(null)
+            client.options().uri(path).header(HttpHeaders.ORIGIN, ORIGIN)
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, method.name())
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "authorization,content-type")
+                .exchange().expectStatus().isOk
+                .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
+            client.method(method).uri(path).exchange().expectStatus().isUnauthorized
+            client.method(method).uri(path).headers { it.setBearerAuth(token()) }
+                .exchange().expectStatus().isForbidden
+            assertThat(devhubRequest.get()).isNull()
+            client.method(method).uri(path).headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
+                .header("X-User-Id", OWNER)
+                .exchange().expectStatus().is2xxSuccessful
+            assertThat(devhubRequest.get()).isEqualTo(Request(method.name(), path))
+        }
+    }
+
     @ParameterizedTest
     @CsvSource("GET,/api/notes", "POST,/api/notes", "PUT,/api/notes/42", "DELETE,/api/notes/42",
         "PUT,/api/notes/42/publication", "DELETE,/api/notes/42/publication",
@@ -173,7 +204,10 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
 
     @ParameterizedTest
     @CsvSource("POST,/api/summary", "PUT,/api/tasks", "GET,/api/tasks/", "GET,/api/tasks/42", "GET,/api/conversations", "GET,/api/conversations/42", "GET,/api/stream", "GET,/api/unknown", "GET,/admin-api/contacts",
-        "POST,/api/public/notes", "GET,/api/public/notes/42", "GET,/api/notes/42", "GET,/api/tasks/42/publication")
+        "POST,/api/public/notes", "GET,/api/public/notes/42", "GET,/api/notes/42", "GET,/api/tasks/42/publication",
+        "POST,/api/workshop", "GET,/api/workshop/scrums", "GET,/api/workshop/notes/00042",
+        "DELETE,/api/workshop/settings", "PUT,/api/workshop/scrums/no-uuid/items/42/decision",
+        "GET,/api/workshop/notes/42/read", "POST,/api/workshop/jobs/no-uuid/retry", "GET,/api/public/workshop")
     fun `unlisted requests never reach Devhub`(method: String, path: String) {
         client.method(HttpMethod.valueOf(method)).uri(path)
             .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
