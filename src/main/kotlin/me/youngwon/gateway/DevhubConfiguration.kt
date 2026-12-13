@@ -124,7 +124,7 @@ class DevhubConfiguration(
         path == NOTES -> listOf("GET", "HEAD", "POST")
         path == PUBLIC_NOTES -> listOf("GET", "HEAD")
         path == WORKSHOP || WORKSHOP_THREAD.matches(path) -> listOf("GET", "HEAD")
-        path == "$WORKSHOP/settings" || WORKSHOP_READ.matches(path) || WORKSHOP_DECISION.matches(path) -> listOf("PUT")
+        CATEGORY.matches(path) || path == "$WORKSHOP/settings" || WORKSHOP_READ.matches(path) || WORKSHOP_DECISION.matches(path) -> listOf("PUT")
         path == "$WORKSHOP/scrums" || WORKSHOP_MESSAGES.matches(path) || WORKSHOP_RETRY.matches(path) -> listOf("POST")
         NOTE.matches(path) || PUBLICATION.matches(path) -> listOf("PUT", "DELETE")
         else -> null
@@ -166,5 +166,6 @@ class DevhubConfiguration(
         val WORKSHOP_RETRY = Regex("$WORKSHOP/jobs/$UUID/retry")
         val NOTE = Regex("/api/notes/[1-9][0-9]{0,18}")
         val PUBLICATION = Regex("/api/(tasks|notes)/[1-9][0-9]{0,18}/publication")
+        val CATEGORY = Regex("/api/(tasks|notes)/$ID/category")
     }
 }

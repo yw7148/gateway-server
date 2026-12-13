@@ -62,13 +62,13 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             .expectBody().json("""{"recent":[{"id":42,"state":"completed"}]}""")
         assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/summary?view=short"))
 
-        client.get().uri("/api/tasks?limit=5")
+        client.get().uri("/api/tasks?q=synthetic&category=development")
             .header(HttpHeaders.ORIGIN, ORIGIN).headers { it.setBearerAuth(jwt) }
             .header("X-User-Id", "ignored")
             .exchange().expectStatus().isOk
             .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
             .expectBody().json("""[{"id":42,"messages":[{"content":"fixture-only"}]}]""")
-        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/tasks?limit=5"))
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/api/tasks?q=synthetic&category=development"))
 
         val body = """{"task":"local fixture"}"""
         client.post().uri("/api/tasks?mode=queue").header(HttpHeaders.ORIGIN, ORIGIN)
@@ -105,6 +105,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             "/api/workshop/scrums" to HttpMethod.POST,
             "/api/workshop/scrums/$id/items/42/decision" to HttpMethod.PUT,
             "/api/workshop/jobs/$id/retry" to HttpMethod.POST,
+            "/api/notes/9223372036854775807/category" to HttpMethod.PUT,
+            "/api/tasks/42/category" to HttpMethod.PUT,
         )
         for ((path, method) in methods) {
             devhubRequest.set(null)
@@ -207,7 +209,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         "POST,/api/public/notes", "GET,/api/public/notes/42", "GET,/api/notes/42", "GET,/api/tasks/42/publication",
         "POST,/api/workshop", "GET,/api/workshop/scrums", "GET,/api/workshop/notes/00042",
         "DELETE,/api/workshop/settings", "PUT,/api/workshop/scrums/no-uuid/items/42/decision",
-        "GET,/api/workshop/notes/42/read", "POST,/api/workshop/jobs/no-uuid/retry", "GET,/api/public/workshop")
+        "GET,/api/workshop/notes/42/read", "POST,/api/workshop/jobs/no-uuid/retry", "GET,/api/public/workshop",
+        "GET,/api/notes/42/category", "DELETE,/api/tasks/42/category", "PUT,/api/tasks/0042/category", "PUT,/api/public/notes/42/category")
     fun `unlisted requests never reach Devhub`(method: String, path: String) {
         client.method(HttpMethod.valueOf(method)).uri(path)
             .headers { it.setBearerAuth(token(roles = listOf("ADMIN"))) }
