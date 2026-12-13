@@ -22,6 +22,7 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 �
 | `GET /api/notes`, `HEAD /api/notes`, `POST /api/notes` | ADMIN |
 | `PUT /api/notes/{id}`, `DELETE /api/notes/{id}` | ADMIN |
 | `PUT /api/{tasks 또는 notes}/{id}/publication`, `DELETE /api/{tasks 또는 notes}/{id}/publication` | ADMIN |
+| `PUT /api/{tasks 또는 notes}/{id}/category` | ADMIN |
 | `GET/HEAD /api/workshop`, `GET/HEAD /api/workshop/notes/{id}` | ADMIN |
 | `POST /api/workshop/notes/{id}/messages`, `PUT /api/workshop/notes/{id}/read` | ADMIN |
 | `PUT /api/workshop/settings`, `POST /api/workshop/scrums` | ADMIN |
