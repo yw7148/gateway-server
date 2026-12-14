@@ -81,6 +81,7 @@ class DevhubConfiguration(
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
                         .removeRequestHeader(MCP_SUBJECT_HEADER)
+                        .removeRequestHeader(MCP_SCOPES_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
                         .filter { exchange, chain ->
                             if (!isMcpRequest(exchange)) return@filter chain.filter(exchange)
@@ -89,7 +90,9 @@ class DevhubConfiguration(
                                 .switchIfEmpty(Mono.error(ResponseStatusException(HttpStatus.FORBIDDEN)))
                                 .flatMap { authentication ->
                                     val request = exchange.request.mutate()
-                                        .header(MCP_SUBJECT_HEADER, authentication.token.subject).build()
+                                        .header(MCP_SUBJECT_HEADER, authentication.token.subject)
+                                        .header(MCP_SCOPES_HEADER, mcpScopes(authentication.token).joinToString(" "))
+                                        .build()
                                     chain.filter(exchange.mutate().request(request).build())
                                 }
                         }
@@ -110,7 +113,7 @@ class DevhubConfiguration(
 
         val challenge = ServerAuthenticationEntryPoint { exchange, exception ->
             val error = if (exception is OAuth2AuthenticationException) "invalid_token" else null
-            exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge(error))
+            exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge(error, MCP_SCOPES.joinToString(" ")))
             exchange.response.statusCode = HttpStatus.UNAUTHORIZED
             exchange.response.setComplete()
         }
@@ -138,7 +141,9 @@ class DevhubConfiguration(
                 exchanges.anyExchange().access { authentication, _ ->
                     authentication.ofType(JwtAuthenticationToken::class.java)
                         .filter { it.isAuthenticated }
-                        .map<AuthorizationResult> { AuthorizationDecision(isMcpOwner(it.token) && hasMcpReadScope(it.token)) }
+                        .map<AuthorizationResult> {
+                            AuthorizationDecision(isMcpOwner(it.token) && MCP_READ_SCOPE in mcpScopes(it.token))
+                        }
                         .defaultIfEmpty(AuthorizationDecision(false))
                 }
             }
@@ -220,11 +225,13 @@ class DevhubConfiguration(
     private fun isMcpOwner(jwt: Jwt): Boolean =
         jwt.subject == mcpOwnerSubject && (jwt.claims["roles"] as? Collection<*>)?.contains("ADMIN") == true
 
-    private fun hasMcpReadScope(jwt: Jwt): Boolean =
-        (jwt.claims["scope"] as? String)?.split(' ')?.contains(MCP_READ_SCOPE) == true
+    private fun mcpScopes(jwt: Jwt): List<String> {
+        val granted = (jwt.claims["scope"] as? String)?.split(' ').orEmpty()
+        return MCP_SCOPES.filter { it in granted }
+    }
 
-    private fun mcpChallenge(error: String?): String {
-        val discovery = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_READ_SCOPE\""
+    private fun mcpChallenge(error: String?, scopes: String = MCP_READ_SCOPE): String {
+        val discovery = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$scopes\""
         return if (error == null) "Bearer $discovery" else "Bearer error=\"$error\", $discovery"
     }
 
@@ -279,7 +286,9 @@ class DevhubConfiguration(
         const val MCP_RESOURCE = "$MCP_ORIGIN$MCP_PATH"
         const val MCP_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
         const val MCP_SUBJECT_HEADER = "X-Devhub-Mcp-Subject"
+        const val MCP_SCOPES_HEADER = "X-Devhub-Mcp-Scopes"
         const val MCP_READ_SCOPE = "devhub:drafts:read"
+        val MCP_SCOPES = listOf(MCP_READ_SCOPE, "devhub:drafts:write", "devhub:drafts:publish")
         val MCP_OWNER_SUBJECT = Regex("google:[A-Za-z0-9_-]+")
         const val SUMMARY = "/api/summary"
         const val TASKS = "/api/tasks"
