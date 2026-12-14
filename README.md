@@ -104,4 +104,4 @@ DevHub 호스트는 Cloudflare Tunnel을 통해 Gateway에 연결합니다. DevH
 
 </details>
 
-직접 작성한 코드는 [MIT 라이선스](LICENSE)를 따릅니다. 포함된 제3자 배포물과 외부 권리·제외 범위는 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)를 참고하세요.
+직접 작성한 구현 코드와 빌드·배포 설정 코드에만 [MIT 라이선스](LICENSE)가 적용되며, 문서·소개글·고지 자체와 제3자 배포물·외부 권리는 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 기준에 따라 제외됩니다.
