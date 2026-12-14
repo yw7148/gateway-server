@@ -9,18 +9,27 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
+import org.springframework.http.HttpStatus
+import org.springframework.security.authorization.AuthorizationDecision
+import org.springframework.security.authorization.AuthorizationResult
+import org.springframework.security.config.web.server.SecurityWebFiltersOrder
 import org.springframework.security.config.web.server.ServerHttpSecurity
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter
 import org.springframework.security.oauth2.server.resource.authentication.ReactiveJwtAuthenticationConverterAdapter
 import org.springframework.security.oauth2.server.resource.web.server.authentication.ServerBearerTokenAuthenticationConverter
 import org.springframework.security.web.server.SecurityWebFilterChain
+import org.springframework.security.web.server.ServerAuthenticationEntryPoint
 import org.springframework.security.web.server.context.NoOpServerSecurityContextRepository
 import org.springframework.security.web.server.savedrequest.NoOpServerRequestCache
 import org.springframework.security.web.server.util.matcher.ServerWebExchangeMatcher
 import org.springframework.security.web.server.util.matcher.ServerWebExchangeMatcher.MatchResult
 import org.springframework.util.AntPathMatcher
 import org.springframework.web.cors.CorsConfiguration
+import org.springframework.web.server.ResponseStatusException
 import org.springframework.web.server.ServerWebExchange
 import reactor.core.publisher.Mono
 
@@ -32,8 +41,10 @@ class DevhubConfiguration(
     @param:Value("\${gateway.devhub.frontend-origin}") private val frontendOrigin: String,
     @Value("\${gateway.portfolio.host}") portfolioHost: String,
     @Value("\${gateway.auth.audience}") portfolioAudience: String,
+    @param:Value("\${gateway.devhub.mcp-owner-subject}") private val mcpOwnerSubject: String,
 ) {
     private val upstream = baseUrl.takeUnless(String::isBlank)?.let { originUri("DEVHUB_BASE_URL", it) }
+    private val mcpEnabled = upstream != null && mcpOwnerSubject.isNotEmpty()
 
     init {
         if (upstream != null) {
@@ -46,6 +57,15 @@ class DevhubConfiguration(
             }
             originUri("DEVHUB_FRONTEND_ORIGIN", frontendOrigin)
         }
+        if (mcpEnabled) {
+            require(host.equals(MCP_HOST, ignoreCase = true)) { "Devhub MCP requires DEVHUB_HOST=$MCP_HOST." }
+            require(audience != MCP_RESOURCE && portfolioAudience != MCP_RESOURCE) {
+                "REST audiences must differ from the Devhub MCP resource."
+            }
+            require(MCP_OWNER_SUBJECT.matches(mcpOwnerSubject)) {
+                "DEVHUB_MCP_OWNER_SUBJECT must contain a Google principal subject."
+            }
+        }
     }
 
     @Bean
@@ -53,11 +73,26 @@ class DevhubConfiguration(
         val routes = builder.routes()
         val target = upstream ?: return routes.build()
         return routes.route("devhub-api") { route ->
-            route.predicate { exchange -> matchesHost(exchange) && (isHealth(exchange) || isPublic(exchange) || isProtected(exchange)) }
+            route.predicate { exchange ->
+                matchesHost(exchange) && (isHealth(exchange) || isPublic(exchange) || isProtected(exchange) ||
+                    isMcpRequest(exchange) || isMcpMetadata(exchange))
+            }
                 .filters { filters ->
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
+                        .removeRequestHeader(MCP_SUBJECT_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
+                        .filter { exchange, chain ->
+                            if (!isMcpRequest(exchange)) return@filter chain.filter(exchange)
+
+                            exchange.getPrincipal<JwtAuthenticationToken>()
+                                .switchIfEmpty(Mono.error(ResponseStatusException(HttpStatus.FORBIDDEN)))
+                                .flatMap { authentication ->
+                                    val request = exchange.request.mutate()
+                                        .header(MCP_SUBJECT_HEADER, authentication.token.subject).build()
+                                    chain.filter(exchange.mutate().request(request).build())
+                                }
+                        }
                 }
                 .uri(target)
         }.build()
@@ -65,6 +100,73 @@ class DevhubConfiguration(
 
     @Bean
     @Order(2)
+    fun devhubMcpSecurity(
+        http: ServerHttpSecurity,
+        @Value("\${gateway.auth.issuer-uri}") issuer: String,
+        @Value("\${gateway.auth.jwk-set-uri}") jwkSetUri: String,
+    ): SecurityWebFilterChain {
+        http.securityMatcher(matcher { matchesHost(it) && isMcpRequest(it) })
+        if (!mcpEnabled) return http.build()
+
+        val challenge = ServerAuthenticationEntryPoint { exchange, exception ->
+            val error = if (exception is OAuth2AuthenticationException) "invalid_token" else null
+            exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge(error))
+            exchange.response.statusCode = HttpStatus.UNAUTHORIZED
+            exchange.response.setComplete()
+        }
+
+        return http
+            .securityContextRepository(NoOpServerSecurityContextRepository.getInstance())
+            .requestCache { it.requestCache(NoOpServerRequestCache.getInstance()) }
+            .csrf { it.disable() }
+            .addFilterBefore({ exchange, chain ->
+                val origin = exchange.request.headers[HttpHeaders.ORIGIN]
+                when {
+                    origin != null && origin != listOf(MCP_ORIGIN) -> {
+                        exchange.response.statusCode = HttpStatus.FORBIDDEN
+                        exchange.response.setComplete()
+                    }
+                    exchange.request.queryParams.containsKey("access_token") -> {
+                        exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge("invalid_request"))
+                        exchange.response.statusCode = HttpStatus.BAD_REQUEST
+                        exchange.response.setComplete()
+                    }
+                    else -> chain.filter(exchange)
+                }
+            }, SecurityWebFiltersOrder.AUTHENTICATION)
+            .authorizeExchange { exchanges ->
+                exchanges.anyExchange().access { authentication, _ ->
+                    authentication.ofType(JwtAuthenticationToken::class.java)
+                        .filter { it.isAuthenticated }
+                        .map<AuthorizationResult> { AuthorizationDecision(isMcpOwner(it.token) && hasMcpReadScope(it.token)) }
+                        .defaultIfEmpty(AuthorizationDecision(false))
+                }
+            }
+            .exceptionHandling { exceptions ->
+                exceptions.authenticationEntryPoint(challenge)
+                exceptions.accessDeniedHandler { exchange, _ ->
+                    exchange.getPrincipal<JwtAuthenticationToken>().filter { isMcpOwner(it.token) }.hasElement()
+                        .flatMap { scopeDenied ->
+                            if (scopeDenied) {
+                                exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge("insufficient_scope"))
+                            }
+                            exchange.response.statusCode = HttpStatus.FORBIDDEN
+                            exchange.response.setComplete()
+                        }
+                }
+            }
+            .oauth2ResourceServer { server ->
+                server.authenticationEntryPoint(challenge)
+                server.jwt {
+                    it.jwtDecoder(createJwtDecoder(issuer, jwkSetUri, MCP_RESOURCE, requireSingleAudience = true))
+                    it.jwtAuthenticationConverter { jwt -> Mono.just(JwtAuthenticationToken(jwt, emptyList())) }
+                }
+            }
+            .build()
+    }
+
+    @Bean
+    @Order(3)
     fun devhubSecurity(
         http: ServerHttpSecurity,
         @Value("\${gateway.auth.issuer-uri}") issuer: String,
@@ -88,7 +190,7 @@ class DevhubConfiguration(
             .csrf { it.disable() }
             .cors { it.configurationSource(::corsConfiguration) }
             .authorizeExchange { exchanges ->
-                exchanges.matchers(matcher { isHealth(it) || isPublic(it) }).permitAll()
+                exchanges.matchers(matcher { isHealth(it) || isPublic(it) || isMcpMetadata(it) }).permitAll()
                     .matchers(matcher(::isProtected)).hasRole("ADMIN")
                     .anyExchange().denyAll()
             }
@@ -106,6 +208,25 @@ class DevhubConfiguration(
 
     private fun matchesHost(exchange: ServerWebExchange): Boolean =
         exchange.request.headers.host?.hostString.equals(host, ignoreCase = true)
+
+    private fun isMcpRequest(exchange: ServerWebExchange): Boolean =
+        mcpEnabled && exchange.request.uri.rawPath == MCP_PATH &&
+            exchange.request.method in listOf(HttpMethod.GET, HttpMethod.POST)
+
+    private fun isMcpMetadata(exchange: ServerWebExchange): Boolean =
+        mcpEnabled && exchange.request.uri.rawPath == MCP_METADATA_PATH &&
+            exchange.request.method in listOf(HttpMethod.GET, HttpMethod.HEAD)
+
+    private fun isMcpOwner(jwt: Jwt): Boolean =
+        jwt.subject == mcpOwnerSubject && (jwt.claims["roles"] as? Collection<*>)?.contains("ADMIN") == true
+
+    private fun hasMcpReadScope(jwt: Jwt): Boolean =
+        (jwt.claims["scope"] as? String)?.split(' ')?.contains(MCP_READ_SCOPE) == true
+
+    private fun mcpChallenge(error: String?): String {
+        val discovery = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_READ_SCOPE\""
+        return if (error == null) "Bearer $discovery" else "Bearer error=\"$error\", $discovery"
+    }
 
     private fun isHealth(exchange: ServerWebExchange): Boolean =
         exchange.request.uri.rawPath == "/healthz" && exchange.request.method == HttpMethod.GET
@@ -152,6 +273,14 @@ class DevhubConfiguration(
     }
 
     private companion object {
+        const val MCP_HOST = "devhub-api.youngwon.me"
+        const val MCP_ORIGIN = "https://$MCP_HOST"
+        const val MCP_PATH = "/mcp"
+        const val MCP_RESOURCE = "$MCP_ORIGIN$MCP_PATH"
+        const val MCP_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
+        const val MCP_SUBJECT_HEADER = "X-Devhub-Mcp-Subject"
+        const val MCP_READ_SCOPE = "devhub:drafts:read"
+        val MCP_OWNER_SUBJECT = Regex("google:[A-Za-z0-9_-]+")
         const val SUMMARY = "/api/summary"
         const val TASKS = "/api/tasks"
         const val NOTES = "/api/notes"

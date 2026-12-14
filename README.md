@@ -16,6 +16,8 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 �
 | 요청 | Gateway 권한 검사 |
 | --- | --- |
 | `GET /healthz` | 공개 (상태 코드만) |
+| `GET` 및 `HEAD /.well-known/oauth-protected-resource/mcp` | MCP가 활성화된 경우 공개 |
+| `POST /mcp`, `GET /mcp` | MCP 전용 액세스 토큰과 개인 관리자 권한 필요 |
 | `GET /api/summary` | 유효한 Devhub JWT의 `roles` 배열에 `ADMIN` 필요 |
 | `GET /api/tasks`, `POST /api/tasks` | 신뢰 issuer의 유효한 JWT, Devhub audience, `roles` 배열에 `ADMIN` 필요 |
 | `GET /api/public/notes`, `HEAD /api/public/notes` | 공개 (게시된 공개 메모만) |
@@ -36,6 +38,7 @@ Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 �
 | `DEVHUB_HOST` | `devhub-api.youngwon.me` |
 | `DEVHUB_API_AUDIENCE` | `devhub-api` |
 | `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
+| `DEVHUB_MCP_OWNER_SUBJECT` | 미설정 (MCP 경로 비활성) |
 
 `DEVHUB_BASE_URL`에는 신뢰하는 사설 서비스 또는 로컬 프록시의 origin을 설정합니다. 경로, 쿼리, 인증정보가 포함된 URL은 기동 오류로 처리하며, 활성화 시 Devhub 호스트와 audience는 Portfolio 설정과 구별해야 합니다. 인증 서버는 공용 `AUTH_ISSUER_URI`, `AUTH_JWK_SET_URI`를 사용합니다. 관리자 권한은 Auth Server가 서명한 Devhub access token의 `roles` 배열에서만 확인합니다. 기존 소유자 설정은 더 이상 필요하지 않습니다.
 
@@ -47,6 +50,14 @@ DEVHUB_BASE_URL=http://127.0.0.1:8082 \
 ```
 
 운영에서는 홈서버 Cloudflare Tunnel에서 Devhub 호스트를 Gateway에 연결합니다. Gateway readiness는 `GET /healthz`를 사용하며, 이전 Auth Server 버전은 Devhub 토큰에 관리자 역할을 발급하지 않으므로 Auth Server를 먼저 갱신해야 합니다. 홈서버의 Devhub API 포트는 승인된 Gateway 사설 연결에만 허용하고, 실제 출발지 기준의 연결 검증이 완료된 뒤 운영 인증 전환을 합니다.
+
+### 원격 MCP
+
+`DEVHUB_MCP_OWNER_SUBJECT`에는 `google:<Google subject>` 형태의 개인 관리자 식별자를 Gateway와 Devhub API 양쪽에 동일하게 설정합니다. MCP를 활성화하려면 `DEVHUB_BASE_URL`과 기본 `DEVHUB_HOST`인 `devhub-api.youngwon.me`를 사용해야 합니다. 공개 MCP와 보호 리소스 메타데이터 경로는 이 호스트에서 Gateway로 연결합니다. 메타데이터와 stateless 조회 도구 응답은 같은 사설 Devhub API가 제공합니다. 인증된 `GET /mcp`에는 Devhub API가 `405`와 `Allow: POST`를 반환합니다.
+
+Auth Server는 `https://devhub-api.youngwon.me/mcp`를 OAuth resource와 토큰의 단일 audience로 발급해야 합니다. Gateway는 공용 issuer의 서명과 유효기간, 해당 audience, 설정된 subject, `roles`의 `ADMIN`, `scope`의 `devhub:drafts:read`를 확인합니다. 토큰이 없거나 유효하지 않으면 `401`과 보호 리소스 메타데이터를 가리키는 `WWW-Authenticate`를 반환합니다. 개인 관리자에게 조회 scope가 없으면 `403`과 `insufficient_scope` 도전을 반환합니다. [MCP 인증 명세](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Subject`를 제거하고, 승인된 `/mcp` 요청에만 검증한 subject를 다시 설정합니다. Devhub API는 이 헤더를 설정된 subject와 비교합니다. `Authorization`과 `X-User-Id`는 사설 업스트림으로 전달하지 않습니다. Devhub API로의 사설 Gateway 연결 제한을 유지한 상태에서 두 MCP 경로를 활성화합니다. `/mcp`에 `Origin`이 있다면 `https://devhub-api.youngwon.me` 한 값만 허용합니다.
 
 ## 로컬 실행
 

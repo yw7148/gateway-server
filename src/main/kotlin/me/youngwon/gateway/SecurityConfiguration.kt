@@ -60,7 +60,7 @@ class SecurityConfiguration {
     }
 
     @Bean
-    @Order(3)
+    @Order(4)
     fun publicSecurity(http: ServerHttpSecurity): SecurityWebFilterChain = http {
         securityContextRepository = NoOpServerSecurityContextRepository.getInstance()
         requestCache { requestCache = NoOpServerRequestCache.getInstance() }
@@ -76,7 +76,12 @@ class SecurityConfiguration {
     ): ReactiveJwtDecoder = createJwtDecoder(issuer, jwkSetUri, audience)
 }
 
-internal fun createJwtDecoder(issuer: String, jwkSetUri: String, audience: String): ReactiveJwtDecoder =
+internal fun createJwtDecoder(
+    issuer: String,
+    jwkSetUri: String,
+    audience: String,
+    requireSingleAudience: Boolean = false,
+): ReactiveJwtDecoder =
     NimbusReactiveJwtDecoder.withJwkSetUri(jwkSetUri).build().apply {
         val timestamps = JwtTimestampValidator(Duration.ZERO).apply {
             setAllowEmptyExpiryClaim(false)
@@ -84,7 +89,9 @@ internal fun createJwtDecoder(issuer: String, jwkSetUri: String, audience: Strin
         setJwtValidator(JwtValidators.createDefaultWithValidators(
             timestamps,
             JwtIssuerValidator(issuer),
-            JwtAudienceValidator(audience),
+            if (requireSingleAudience) {
+                JwtClaimValidator<List<String>>(JwtClaimNames.AUD) { it == listOf(audience) }
+            } else JwtAudienceValidator(audience),
             JwtClaimValidator<String>(JwtClaimNames.SUB) { subject ->
                 !subject.isNullOrBlank() && subject.none(Char::isISOControl)
             },
