@@ -30,6 +30,7 @@ gateway:
     base-url: ${DEVHUB_BASE_URL:}
     audience: ${DEVHUB_API_AUDIENCE:devhub-api}
     frontend-origin: ${DEVHUB_FRONTEND_ORIGIN:https://devhub.youngwon.me}
+    serendipity-client-key: ${DEVHUB_SERENDIPITY_CLIENT_KEY:}
     mcp-owner-subject: ${DEVHUB_MCP_OWNER_SUBJECT:}
   auth:
     issuer-uri: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}

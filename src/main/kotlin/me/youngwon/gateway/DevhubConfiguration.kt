@@ -81,6 +81,7 @@ class DevhubConfiguration(
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
                         .removeRequestHeader(MCP_SUBJECT_HEADER)
+                        .removeRequestHeader(SERENDIPITY_CLIENT_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
                         .filter { exchange, chain ->
                             if (!isMcpRequest(exchange)) return@filter chain.filter(exchange)

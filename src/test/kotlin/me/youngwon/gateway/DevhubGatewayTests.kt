@@ -421,6 +421,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             registry.add("gateway.portfolio.base-url") { issuer }
             registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
             registry.add("gateway.devhub.mcp-owner-subject") { OWNER }
+            registry.add("gateway.devhub.serendipity-client-key") { "10".repeat(32) }
         }
 
         @JvmStatic
