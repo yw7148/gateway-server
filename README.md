@@ -1,57 +1,30 @@
 # Gateway Server
 
-Kotlin, Java 17, Spring Boot 기반의 Spring Cloud Gateway입니다. `portfolio-api.youngwon.me`로 들어온 `/api/**`와 `/admin-api/**` 요청을 포트폴리오 API에 전달합니다. API가 추가되면 포트폴리오 서버에서 경로와 메서드를 처리합니다. [Spring Cloud Gateway 라우트 규칙](https://docs.spring.io/spring-cloud-gateway/reference/5.0/spring-cloud-gateway-server-webflux/request-predicates-factories.html)
+youngwon.me의 포트폴리오와 DevHub API 요청을 호스트와 경로에 따라 전달하는 Spring Cloud Gateway입니다. 인증 서버가 로그인과 액세스 토큰 발급을 맡고, 게이트웨이는 API별 토큰과 관리자 권한을 검사합니다.
 
-| 경로 예시 | Gateway 권한 검사 |
-| --- | --- |
-| `GET /api/v1/projects`, `POST /api/v1/contacts` | Gateway에서 인증을 요구하지 않습니다. |
-| `/admin-api` 및 그 하위 경로 | 모든 메서드에 유효한 JWT 액세스 토큰과 `roles` 클레임의 `ADMIN` 값을 요구합니다. |
+[라우팅과 권한](#라우팅과-권한) · [로컬 실행](#로컬-실행) · [검증](#검증)
 
-Gateway에서 인증·인가를 처리합니다. 포트폴리오 API로 보낼 때는 경로를 그대로 전달하고 `Authorization`과 `X-User-Id` 헤더를 제거합니다.
+클라이언트 → **Gateway Server**
 
-## Devhub
+- `portfolio-api.youngwon.me` → 포트폴리오 API
+- `devhub-api.youngwon.me` → DevHub API
 
-`devhub-api.youngwon.me`는 아래 허용 목록의 요청만 Devhub의 사설 HTTP(S) origin으로 전달합니다.
+## 라우팅과 권한
 
-| 요청 | Gateway 권한 검사 |
-| --- | --- |
-| `GET /healthz` | 공개 (상태 코드만) |
-| `GET` 및 `HEAD /.well-known/oauth-protected-resource/mcp` | MCP가 활성화된 경우 공개 |
-| `POST /mcp`, `GET /mcp` | MCP 전용 액세스 토큰과 개인 관리자 권한 필요 |
-| `GET /api/summary` | 유효한 Devhub JWT의 `roles` 배열에 `ADMIN` 필요 |
-| `GET /api/tasks`, `POST /api/tasks` | 신뢰 issuer의 유효한 JWT, Devhub audience, `roles` 배열에 `ADMIN` 필요 |
-| `GET /api/public/notes`, `HEAD /api/public/notes` | 공개 (게시된 공개 메모만) |
-| `GET /api/notes`, `HEAD /api/notes`, `POST /api/notes` | ADMIN |
-| `PUT /api/notes/{id}`, `DELETE /api/notes/{id}` | ADMIN |
-| `PUT /api/{tasks 또는 notes}/{id}/publication`, `DELETE /api/{tasks 또는 notes}/{id}/publication` | ADMIN |
-| `PUT /api/{tasks 또는 notes}/{id}/category` | ADMIN |
-| `GET/HEAD /api/workshop`, `GET/HEAD /api/workshop/notes/{id}` | ADMIN |
-| `POST /api/workshop/notes/{id}/messages`, `PUT /api/workshop/notes/{id}/read` | ADMIN |
-| `PUT /api/workshop/settings`, `POST /api/workshop/scrums` | ADMIN |
-| `PUT /api/workshop/scrums/{uuid}/items/{id}/decision`, `POST /api/workshop/jobs/{uuid}/retry` | ADMIN |
+| API | 공개 요청 | 관리자 요청 |
+| --- | --- | --- |
+| 포트폴리오 | `/api/**` (예: `GET /api/v1/projects`) | `/admin-api`와 하위 경로 전체 |
+| DevHub REST API | `GET /healthz`, `GET`·`HEAD /api/public/notes` | 요약, 태스크, 메모, 워크숍 등 허용 목록에 등록된 경로와 메서드 |
 
-유효하지 않거나 누락된 액세스 토큰에는 `401`, 유효한 비관리자 토큰에는 `403`을 반환합니다. 승인된 요청의 경로, 쿼리, 메서드, 본문을 유지하며 `Authorization` 및 `X-User-Id`를 제거합니다. 허용된 프론트 오리진의 실제 응답과 인증 없는 preflight에 CORS를 적용합니다. 허용 헤더는 `Authorization`, `Content-Type`입니다. 공개 목록은 정확한 경로의 GET/HEAD만 익명 허용합니다. Devhub API가 응답하는 `Cache-Control: no-store`를 전달하며 중간 캐시에서 별도로 캐시하지 않아야 합니다.
+표의 관리자 요청에는 인증 서버가 발급한 JWT 액세스 토큰이 필요합니다. 게이트웨이는 JWKS의 공개 키로 서명을 확인하고 `iss`, `aud`, `exp`, `sub`와 `roles`의 `ADMIN` 권한을 검사합니다. 기본 audience는 포트폴리오가 `portfolio-api`, DevHub가 `devhub-api`입니다. 백엔드로 전달할 때 요청 경로를 유지하고 `Authorization`, `X-User-Id` 헤더를 제거합니다.
 
-| 환경 변수 | 기본값 |
-| --- | --- |
-| `DEVHUB_BASE_URL` | 미설정 (Devhub 전체 비활성) |
-| `DEVHUB_HOST` | `devhub-api.youngwon.me` |
-| `DEVHUB_API_AUDIENCE` | `devhub-api` |
-| `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
-| `DEVHUB_MCP_OWNER_SUBJECT` | 미설정 (MCP 경로 비활성) |
+- 포트폴리오 경로는 [라우팅 설정](src/main/resources/application.yml), 관리자 권한은 [보안 설정](src/main/kotlin/me/youngwon/gateway/SecurityConfiguration.kt)에서 관리합니다.
+- DevHub의 [허용 목록과 CORS 정책](src/main/kotlin/me/youngwon/gateway/DevhubConfiguration.kt)은 경로와 HTTP 메서드를 함께 검사합니다. 허용된 프론트엔드 origin의 preflight는 인증 없이 처리하며, 요청 헤더는 `Authorization`과 `Content-Type`을 허용합니다. 공개 메모 응답은 백엔드의 `Cache-Control: no-store`를 그대로 전달합니다.
 
-`DEVHUB_BASE_URL`에는 신뢰하는 사설 서비스 또는 로컬 프록시의 origin을 설정합니다. 경로, 쿼리, 인증정보가 포함된 URL은 기동 오류로 처리하며, 활성화 시 Devhub 호스트와 audience는 Portfolio 설정과 구별해야 합니다. 인증 서버는 공용 `AUTH_ISSUER_URI`, `AUTH_JWK_SET_URI`를 사용합니다. 관리자 권한은 Auth Server가 서명한 Devhub access token의 `roles` 배열에서만 확인합니다. 기존 소유자 설정은 더 이상 필요하지 않습니다.
+<details>
+<summary>원격 MCP</summary>
 
-로컬에서는 지정된 테스트 업스트림과 issuer를 실행한 뒤 예를 들어 다음처럼 Gateway를 시작합니다.
-
-```sh
-DEVHUB_BASE_URL=http://127.0.0.1:8082 \
-./gradlew bootRun
-```
-
-운영에서는 홈서버 Cloudflare Tunnel에서 Devhub 호스트를 Gateway에 연결합니다. Gateway readiness는 `GET /healthz`를 사용하며, 이전 Auth Server 버전은 Devhub 토큰에 관리자 역할을 발급하지 않으므로 Auth Server를 먼저 갱신해야 합니다. 홈서버의 Devhub API 포트는 승인된 Gateway 사설 연결에만 허용하고, 실제 출발지 기준의 연결 검증이 완료된 뒤 운영 인증 전환을 합니다.
-
-### 원격 MCP
+MCP가 활성화되면 `GET`·`HEAD /.well-known/oauth-protected-resource/mcp`를 공개합니다. `POST /mcp`와 `GET /mcp`에는 MCP 전용 액세스 토큰과 개인 관리자 권한이 필요합니다.
 
 `DEVHUB_MCP_OWNER_SUBJECT`에는 `google:<Google subject>` 형태의 개인 관리자 식별자를 Gateway와 Devhub API 양쪽에 동일하게 설정합니다. MCP를 활성화하려면 `DEVHUB_BASE_URL`과 기본 `DEVHUB_HOST`인 `devhub-api.youngwon.me`를 사용해야 합니다. 공개 MCP와 보호 리소스 메타데이터 경로는 이 호스트에서 Gateway로 연결합니다. 메타데이터와 stateless 조회 도구 응답은 같은 사설 Devhub API가 제공합니다. 인증된 `GET /mcp`에는 Devhub API가 `405`와 `Allow: POST`를 반환합니다.
 
@@ -59,11 +32,18 @@ Auth Server는 `https://devhub-api.youngwon.me/mcp`를 OAuth resource와 토큰�
 
 Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Subject`를 제거하고, 승인된 `/mcp` 요청에만 검증한 subject를 다시 설정합니다. Devhub API는 이 헤더를 설정된 subject와 비교합니다. `Authorization`과 `X-User-Id`는 사설 업스트림으로 전달하지 않습니다. Devhub API로의 사설 Gateway 연결 제한을 유지한 상태에서 두 MCP 경로를 활성화합니다. `/mcp`에 `Origin`이 있다면 `https://devhub-api.youngwon.me` 한 값만 허용합니다.
 
+</details>
+
 ## 로컬 실행
 
-1. Java 17과 로컬 Oracle DB를 준비하고 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`으로 실행합니다. [포트폴리오 API](https://github.com/yw7148/portfolio)
-2. 인증 서버를 `local` 프로필로 실행합니다. 관리자 액세스 토큰은 인증 서버의 Authorization Code + PKCE 흐름으로 발급합니다. [인증 서버](https://github.com/yw7148/youngwon-auth-server)
-3. 이 저장소에서 `./gradlew bootRun`을 실행합니다. 공개 경로는 인증 서버 없이도 포트폴리오 API에 연결할 수 있습니다.
+1. JDK 17과 로컬 Oracle DB를 준비합니다. 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`으로 API를 실행합니다. [포트폴리오 DB 설정](https://github.com/yw7148/portfolio#local-oracle-db)
+2. 이 저장소에서 `./gradlew bootRun`을 실행합니다. 게이트웨이는 기본적으로 `127.0.0.1:8081`에서 요청을 받습니다.
+3. 관리자 경로를 확인하려면 인증 서버의 `local` 프로필을 실행하고 Authorization Code + PKCE로 관리자 액세스 토큰을 발급받습니다. 포트폴리오 공개 경로는 인증 서버 없이 확인할 수 있습니다. [인증 서버의 로컬 실행 및 PKCE 안내](https://github.com/yw7148/youngwon-auth-server#pkce-로그인-재현)
+
+DevHub를 로컬에서 확인할 때는 DevHub API 또는 테스트용 프록시를 먼저 띄운 뒤 `DEVHUB_BASE_URL=http://127.0.0.1:8082 ./gradlew bootRun`을 실행합니다. 예시의 포트를 실제 로컬 백엔드에 맞춥니다.
+
+<details>
+<summary>환경 변수와 기본값</summary>
 
 | 환경 변수 | 기본값 |
 | --- | --- |
@@ -74,8 +54,15 @@ Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Su
 | `AUTH_ISSUER_URI` | `http://127.0.0.1:9000` |
 | `AUTH_JWK_SET_URI` | `${AUTH_ISSUER_URI}/oauth2/jwks` |
 | `AUTH_API_AUDIENCE` | `portfolio-api` |
+| `DEVHUB_BASE_URL` | 미설정 (DevHub 라우팅 비활성) |
+| `DEVHUB_HOST` | `devhub-api.youngwon.me` |
+| `DEVHUB_API_AUDIENCE` | `devhub-api` |
+| `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
+| `DEVHUB_MCP_OWNER_SUBJECT` | 미설정 (MCP 경로 비활성) |
 
-`AUTH_ISSUER_URI`와 `AUTH_API_AUDIENCE`는 인증 서버의 액세스 토큰과 일치해야 합니다. Gateway는 JWKS의 공개 키로 서명을 확인하고 `iss`, `aud`, `exp`, `sub`를 검증합니다. 누락되거나 유효하지 않은 토큰에는 `401`을, 유효한 토큰에 `ADMIN` 권한이 없으면 `403`을 반환합니다.
+`DEVHUB_BASE_URL`과 `DEVHUB_FRONTEND_ORIGIN`에는 스킴, 호스트, 필요 시 포트로 구성된 HTTP(S) origin을 사용합니다. DevHub의 호스트와 audience는 각각 포트폴리오 설정과 달라야 합니다. 두 API는 issuer와 JWKS 설정을 공유합니다.
+
+</details>
 
 ## 검증
 
@@ -83,29 +70,38 @@ Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Su
 ./gradlew clean test bootJar
 ```
 
-자동화 테스트는 실제 Gateway와 테스트용 JWKS 및 Portfolio·Devhub API로 라우팅, 서비스별 audience와 권한, CORS, 백엔드 요청의 인증 헤더 제거를 확인합니다.
+[포트폴리오 테스트](src/test/kotlin/me/youngwon/gateway/PortfolioGatewayTests.kt)와 [DevHub 테스트](src/test/kotlin/me/youngwon/gateway/DevhubGatewayTests.kt)는 로컬 테스트 백엔드와 JWKS를 사용해 라우팅, 토큰 검증, 헤더 제거와 DevHub CORS를 확인합니다.
 
-`ACCESS_TOKEN`에는 로컬 인증 서버에서 발급받은 관리자 액세스 토큰을 설정합니다. 로컬 포트폴리오 API를 직접 호출하면 토큰 없이 관리자 조회를 테스트할 수 있습니다.
+로컬 게이트웨이에 요청할 때는 라우팅에 사용할 `Host` 헤더를 지정합니다.
 
 ```sh
-GATEWAY_URL=http://127.0.0.1:8081
-PORTFOLIO_URL=http://127.0.0.1:8080
-PORTFOLIO_HOST=portfolio-api.youngwon.me
-ADMIN_PATH=/admin-api/contacts
+gateway=http://127.0.0.1:8081
+host=portfolio-api.youngwon.me
 
-curl --fail-with-body -H "Host: $PORTFOLIO_HOST" "$GATEWAY_URL/api/v1/projects" # 200
-curl -i -H "Host: $PORTFOLIO_HOST" "$GATEWAY_URL$ADMIN_PATH" # 401
-curl -i -H "Host: $PORTFOLIO_HOST" -H "Authorization: Bearer $ACCESS_TOKEN" \
-  "$GATEWAY_URL$ADMIN_PATH" # 200
-curl -i "$PORTFOLIO_URL$ADMIN_PATH" # 200, 로컬 포트폴리오 API
+# 200
+curl -i -H "Host: $host" \
+  "$gateway/api/v1/projects"
+
+# 401
+curl -i -H "Host: $host" \
+  "$gateway/admin-api/contacts"
 ```
 
-## Kubernetes 전환
+관리자 요청은 로컬 인증 서버에서 발급받은 액세스 토큰을 `Authorization: Bearer <access_token>` 헤더에 넣어 다시 보냅니다.
 
-운영에서는 `portfolio-api.youngwon.me`의 Ingress에서 `/api`와 `/admin-api`의 `Prefix` 경로를 Gateway 서비스로 연결하고, 포트폴리오 API는 `ClusterIP`로 노출합니다. 포트폴리오 Pod의 HTTP 포트에 대해 Gateway Pod에서 오는 연결만 `NetworkPolicy`로 허용하고, 클러스터에서 정책이 적용되는지 확인합니다. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- **401**이면 액세스 토큰의 유무, 만료, issuer, JWKS, 대상 API의 audience를 확인합니다.
+- **403**이면 유효한 액세스 토큰의 `roles`에 `ADMIN`이 있는지 확인합니다. DevHub 브라우저 요청에서는 설정한 프론트엔드 origin, 경로, 메서드도 확인합니다.
+- **라우팅 실패** 시 `Host`와 경로, 로컬 백엔드의 주소 및 기동 상태를 확인합니다. DevHub라면 `DEVHUB_BASE_URL`과 경로·메서드 허용 목록도 확인합니다.
 
-`docker build`는 저장소의 Dockerfile로 Gateway 실행 이미지를 생성합니다. 운영 매니페스트는 [서버 GitOps 저장소](https://github.com/yw7148/server/tree/main/apps/portfolio)에서 관리합니다.
+<details>
+<summary>운영 구성과 컨테이너 릴리스</summary>
 
-## 컨테이너 릴리스
+포트폴리오 Ingress는 `/api`와 `/admin-api`를 Gateway로 보냅니다. 백엔드는 ClusterIP로 노출하며 NetworkPolicy로 Gateway Pod의 연결만 허용합니다. [포트폴리오 GitOps 매니페스트](https://github.com/yw7148/server/tree/main/apps/portfolio)
 
-버전 태그를 푸시하면 테스트 후 Docker Hub의 `yw7148/gateway-server`에 버전 태그와 `latest`를 게시합니다. GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 이미지 쓰기 권한이 있는 `DOCKERHUB_TOKEN`을 설정합니다. 이미지는 `linux/amd64`와 `linux/arm64`를 지원합니다.
+DevHub 호스트는 Cloudflare Tunnel을 통해 Gateway에 연결합니다. DevHub 백엔드에는 승인된 사설 연결만 허용하며, 관리자 요청에는 `ADMIN`을 담은 DevHub 액세스 토큰을 발급할 수 있는 인증 서버가 필요합니다. DevHub 호스트로 들어온 `GET /healthz`는 백엔드로 전달됩니다. 중간 프록시는 공개 메모 응답의 `Cache-Control: no-store`를 따릅니다.
+
+[Dockerfile](Dockerfile)로 실행 이미지를 빌드합니다. 버전 태그를 푸시하면 [릴리스 워크플로](.github/workflows/ci-release.yml)가 테스트를 거쳐 Docker Hub의 `yw7148/gateway-server`에 버전 태그와 `latest`를 게시합니다. 지원 아키텍처는 `linux/amd64`와 `linux/arm64`이며, GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 이미지 쓰기 권한이 있는 `DOCKERHUB_TOKEN`을 사용합니다.
+
+</details>
+
+라이선스는 미지정 상태입니다.
