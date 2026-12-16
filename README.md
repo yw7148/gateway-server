@@ -36,6 +36,22 @@ DevHub API로의 사설 Gateway 연결 제한을 유지한 상태에서 두 MCP 
 
 </details>
 
+## Ethos 재작성 서비스
+
+브라우저는 같은 출처의 `POST /api/lab/ethos/rewrite`를 사용합니다. Vercel 서버는 `https://devhub-api.youngwon.me/api/devhub/lab/ethos/rewrite` 한 곳에 POST를 보냅니다. Gateway는 기존 `DEVHUB_BASE_URL`의 `POST /internal/ethos/rewrite` 한 곳으로 전달합니다. Gateway에는 DevHub API의 사설 연결만 필요합니다.
+
+- `ETHOS_SERVICE_TOKEN`은 Vercel과 Gateway가 공유합니다. `ETHOS_INTERNAL_TOKEN`은 Gateway와 DevHub API가 공유합니다. 각각 독립적으로 생성한 난수 소문자 16진수 64자리입니다. Gateway는 Vercel의 `Authorization: Bearer`를 검증한 뒤 폐기하고, 새 요청에는 내부 Bearer와 검증한 `X-Ethos-Client`, JSON 및 캐시 제어 헤더를 넣습니다. `X-Ethos-Client`는 Vercel이 `ETHOS_CLIENT_HMAC_KEY`로 생성하는 64자리 소문자 16진수 제한 식별자입니다.
+- PUT, GET, OPTIONS 등의 메서드, 쿼리, 경로 변형, DevHub 외부 호스트 이외의 Host와 기본 HTTPS 포트 이외의 포트는 허용하지 않습니다. 서버 요청에는 `Origin`을 넣지 않습니다. 쿠키, 사용자·MCP 헤더 및 임의 전달 헤더는 내부 요청에 포함하지 않습니다. 리디렉션과 자동 재시도는 사용하지 않습니다.
+- Gateway는 실제 요청 바이트를 2 KiB까지 읽습니다. JSON은 `keyword`와 `prompt` 문자열만 허용하며 각각 최대 24 코드포인트와 180 UTF-16 코드 단위입니다. 성공 응답은 최대 1 KiB의 `{ "keyword": "…", "source": "qwen" }`입니다. 전용 경로의 응답은 `Cache-Control: no-store`를 사용하고 Gateway는 본문과 자격, 식별자를 로깅하지 않습니다. 인입과 Vercel에서도 페이로드 추적과 캐시를 비활성화합니다.
+- Gateway는 헤더 검사와 고정 길이 토큰 비교를 거쳐 Bearer와 단일 `X-Ethos-Client` 형식을 확인합니다. 자격 검사에 실패한 요청은 독립적인 거절 한도만 사용합니다. 인증된 요청은 별도 한도를 통과한 뒤 본문 읽기 16개와 DevHub 호출 4개까지 사용할 수 있습니다. 두 요청량 한도는 각각 초당 32개씩 충전되며 순간 허용량은 각각 최대 128개입니다. 포화 시 대기열 없이 `503`과 `Retry-After: 1`을 반환합니다. 본문 읽기 제한은 2초입니다. 모델 25초, Gateway 28초, Vercel 31초, 브라우저 35초의 기한을 사용합니다. 연결이 끊기면 진행 중인 본문 읽기와 DevHub 호출을 취소합니다.
+- 입력 오류 `400`·`408`·`413`·`415`와 DevHub의 `422`·`429`·`503`·`504`는 정해진 JSON 오류로 반환합니다. `429`와 `503`에만 0~3600초의 단일 숫자 `Retry-After`를 전달합니다. 내부 인증 오류, 리디렉션, 연결 실패, 잘못된 모델 응답은 `502`입니다. 내부 오류 본문과 쿠키, 리디렉션 주소는 공개 응답에 포함하지 않습니다.
+
+`DEVHUB_HOST`가 `devhub-api.youngwon.me`이고 `DEVHUB_BASE_URL`이 [승인된 홈 오버레이](https://github.com/yw7148/server/pull/42)의 사설 Service origin과 정확히 일치하며 두 토큰이 유효할 때만 이 경로가 열립니다. 이 요청은 고정된 Service 목적지로 직접 연결합니다. 불일치 시 Ethos 경로는 본문을 읽기 전에 `404`로 닫힙니다. 복구 시 Gateway에서 `ETHOS_SERVICE_TOKEN`을 비우고 다시 시작하면 같은 동작으로 전환됩니다. 인입과 Vercel의 기능 스위치도 함께 닫고 노출 위험이 있던 전용 자격은 교체합니다.
+
+Gateway에서는 `./gradlew test --tests '*EthosRewriteGatewayTests'`를 실행합니다. Vercel 계약 테스트는 `youngwon-frontend` 체크아웃의 `apps/devhub`에서 `node --test test/ethos-rewrite.test.js`로 실행합니다. DevHub API에서는 `backend`에서 `npm test`를 실행해 내부 Bearer, 호출 취소, 성공 스키마와 `Retry-After`를 합성 요청으로 확인합니다. 각 테스트는 모의 요청이나 루프백 서비스만 사용합니다.
+
+릴리스 전에는 검증한 Gateway 커밋 SHA를 고정하고, DevHub 내부 핸들러와 인증이 준비된 뒤 기존 인입에서 지정 경로가 Gateway에 전달되는지 인프라 담당이 확인해야 합니다. 브라우저 공개 경로는 해당 확인과 홈 모델 준비가 끝난 뒤 활성화합니다. 배포는 아래의 기존 태그 기반 이미지 절차와 `prod` 보호 조건을 사용합니다.
+
 ## 로컬 실행
 
 1. JDK 17과 로컬 Oracle DB를 준비합니다. 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`으로 API를 실행합니다. [포트폴리오 DB 설정](https://github.com/yw7148/portfolio#local-oracle-db)

@@ -56,6 +56,18 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @Test
+    fun `Ethos is closed for an unapproved DevHub origin even with valid service credentials`() {
+        client.post().uri(EthosRewriteGateway.PUBLIC_PATH)
+            .header(HttpHeaders.HOST, DEVHUB_HOST)
+            .headers { it.setBearerAuth("a".repeat(64)) }
+            .exchange().expectStatus().isNotFound
+            .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+        assertThat(devhubRequest.get()).isNull()
+        client.get().uri("/healthz").exchange().expectStatus().isOk
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/healthz"))
+    }
+
+    @Test
     fun `admin can read summary and tasks and submit tasks with original paths and body`() {
         val jwt = token(subject = "google:admin", roles = listOf("USER", "ADMIN"))
         client.get().uri("/api/summary?view=short")
@@ -457,6 +469,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             registry.add("gateway.portfolio.base-url") { issuer }
             registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
             registry.add("gateway.devhub.mcp-owner-subject") { OWNER }
+            registry.add("gateway.devhub.ethos.service-token") { "a".repeat(64) }
+            registry.add("gateway.devhub.ethos.internal-token") { "b".repeat(64) }
         }
 
         @JvmStatic
