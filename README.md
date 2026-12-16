@@ -34,6 +34,18 @@ Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Su
 
 </details>
 
+### Serendipity 익명 생성
+
+`POST /api/devhub/lab/serendipity/ideas`는 기존 JSON `keywords` 세 개를 받고 성공 시 `title`, `description`, `model`을 반환합니다. 프론트는 `credentials: 'include'`를 사용합니다. Gateway는 운영의 `https://devhub.youngwon.me` 또는 `local` 프로필의 `http://localhost:5173` 한 origin에만 CORS 자격증명과 `Retry-After` 읽기를 허용합니다. 사전 요청의 허용 메서드는 `POST`, 허용 요청 헤더는 `Content-Type`입니다. 일반 `vercel.app` 프리뷰의 origin은 허용되지 않습니다.
+
+Gateway의 Serendipity 전용 쿠키는 무작위 ID와 서명된 30일 만료 시간을 담습니다. 운영에서 `__Secure-devhub-serendipity`는 호스트 전용으로 발급되며 `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/api/devhub/lab/serendipity/`를 사용합니다. 로컬 HTTP는 같은 경로의 `devhub-serendipity-local`을 사용합니다. 쿠키가 없거나 유효하지 않으면 새 쿠키를 발급하고, 해당 요청은 캐시만 사용할 수 있습니다. 신뢰할 수 있는 방문자 IP가 없어도 캐시만 사용합니다. DevHub가 캐시 미스를 428로 반환하면 브라우저에서 수동 재시도가 필요합니다. 429의 `Retry-After`는 1초부터 31일까지의 정수 초를 전달합니다.
+
+Serendipity 요청은 원본 쿠키, 인증 및 전달 헤더를 업스트림에 보내지 않습니다. Gateway가 검증한 브라우저와 IP의 독립 HMAC 가명값만 각각 `X-Devhub-Serendipity-Client`, `X-Devhub-Serendipity-IP`로 사설 DevHub에 보냅니다. Gateway 복제본은 동일한 전용 서명 키를 유지해야 합니다. 키 교체 시 기존 쿠키와 가명값이 바뀌므로 사용량 정책과 함께 계획해야 합니다.
+
+서명 설정이 비어 있으면 Gateway는 생성 경로를 등록하지 않습니다. 활성 DevHub 호스트의 허용 목록에 없는 익명 요청은 기존 보안 정책에 따라 401로 거부됩니다. DevHub가 모델 비활성을 나타내는 `serendipity_disabled`를 503으로 반환하면 Gateway는 그 고정 코드만 JSON으로 응답합니다. 브라우저의 운영 기본값은 생성 호출 비활성입니다.
+
+운영에서 `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS`를 설정하기 전에 전용 Cloudflare Tunnel의 직전 TCP 연결 주소가 안정적으로 식별되는지, Gateway 직접 접근이 프록시에만 제한되는지, DevHub 직접 접근이 Gateway에만 제한되는지 검증합니다. 전용 edge가 방문자의 `CF-Connecting-IP`를 덮어쓰고 보존해야 합니다. 헤더를 변경할 수 있는 Worker 경로와 Pseudo IPv4의 `Overwrite Headers`는 사용하지 않습니다. Gateway는 허용한 직전 연결의 단일 IP 헤더만 읽고 Worker 표식, 복수 값 또는 잘못된 IP를 거부합니다. Ingress, Vercel 릴레이 등 신뢰 체인이 검증되지 않은 경로는 빈 설정으로 두어 캐시만 제공합니다. 프록시 및 서버에서 쿠키·원본 IP·가명 헤더를 별도로 로깅하지 않습니다. [Cloudflare 방문자 IP 헤더](https://developers.cloudflare.com/fundamentals/reference/http-headers/) · [DevHub Tunnel 구성 기록](https://github.com/yw7148/server/blob/main/docs/devhub-home-tunnel-rollout.md)
+
 ## 로컬 실행
 
 1. JDK 17과 로컬 Oracle DB를 준비합니다. 포트폴리오 저장소에서 `SERVER_ADDRESS=127.0.0.1 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun`으로 API를 실행합니다. [포트폴리오 DB 설정](https://github.com/yw7148/portfolio#local-oracle-db)
@@ -41,6 +53,8 @@ Gateway는 모든 Devhub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Su
 3. 관리자 경로를 확인하려면 인증 서버의 `local` 프로필을 실행하고 Authorization Code + PKCE로 관리자 액세스 토큰을 발급받습니다. 포트폴리오 공개 경로는 인증 서버 없이 확인할 수 있습니다. [인증 서버의 로컬 실행 및 PKCE 안내](https://github.com/yw7148/youngwon-auth-server#pkce-로그인-재현)
 
 DevHub를 로컬에서 확인할 때는 DevHub API 또는 테스트용 프록시를 먼저 띄운 뒤 `DEVHUB_BASE_URL=http://127.0.0.1:8082 ./gradlew bootRun`을 실행합니다. 예시의 포트를 실제 로컬 백엔드에 맞춥니다.
+
+Serendipity는 `SPRING_PROFILES_ACTIVE=local`로 Gateway를 `127.0.0.1:18780`에, DevHub를 `127.0.0.1:18781`에 연결합니다. 개발 프론트 origin과 Gateway URL에는 둘 다 `localhost`를 사용하여 쿠키의 사이트가 일치하게 합니다. `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS`는 로컬에서 비워 두고 임시 서명 키는 실행 환경으로 전달합니다.
 
 <details>
 <summary>환경 변수와 기본값</summary>
@@ -59,6 +73,8 @@ DevHub를 로컬에서 확인할 때는 DevHub API 또는 테스트용 프록시
 | `DEVHUB_API_AUDIENCE` | `devhub-api` |
 | `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
 | `DEVHUB_MCP_OWNER_SUBJECT` | 미설정 (MCP 경로 비활성) |
+| `DEVHUB_SERENDIPITY_CLIENT_KEY` | 미설정 (Serendipity 경로 비활성) |
+| `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS` | 미설정 (운영에서 캐시 전용). 검증된 직전 프록시의 정확한 숫자 IP를 쉼표로 구분 |
 
 `DEVHUB_BASE_URL`과 `DEVHUB_FRONTEND_ORIGIN`에는 스킴, 호스트, 필요 시 포트로 구성된 HTTP(S) origin을 사용합니다. DevHub의 호스트와 audience는 각각 포트폴리오 설정과 달라야 합니다. 두 API는 issuer와 JWKS 설정을 공유합니다.
 

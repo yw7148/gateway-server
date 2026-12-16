@@ -5,9 +5,6 @@ import io.netty.handler.codec.http.HttpHeaderNames
 import java.net.InetSocketAddress
 import java.net.URI
 import java.time.Duration
-import java.util.HexFormat
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.cloud.gateway.route.RouteLocator
 import org.springframework.cloud.gateway.route.builder.RouteLocatorBuilder
@@ -46,18 +43,14 @@ class SerendipityConfiguration(
     @Value("\${gateway.devhub.frontend-origin}") frontendOrigin: String,
     @Value("\${gateway.portfolio.host}") portfolioHost: String,
     @Value("\${gateway.devhub.serendipity-client-key}") clientKey: String,
+    @Value("\${gateway.devhub.serendipity-trusted-proxy-ips}") trustedProxyIps: String,
     @Value("\${server.address}") bindAddress: String,
 ) {
     private val local = environment.matchesProfiles("local")
-    private val host = if (local) "127.0.0.1" else "devhub-api.youngwon.me"
+    private val host = if (local) "localhost" else "devhub-api.youngwon.me"
     private val origin = if (local) "http://localhost:5173" else "https://devhub.youngwon.me"
-    private val key = clientKey.takeUnless(String::isBlank)?.let {
-        require(it.matches(Regex("[0-9a-fA-F]{64}"))) {
-            "DEVHUB_SERENDIPITY_CLIENT_KEY must be a 32-byte key in hex."
-        }
-        SecretKeySpec(HexFormat.of().parseHex(it), HMAC)
-    }
-    private val upstream = baseUrl.takeIf { key != null && it.isNotBlank() }?.let(URI::create)
+    private val identity = clientKey.takeUnless(String::isBlank)?.let { SerendipityIdentity(it, local, trustedProxyIps) }
+    private val upstream = baseUrl.takeIf { identity != null && it.isNotBlank() }?.let(URI::create)
     private val json = JsonMapper.builder()
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
         .build()
@@ -108,9 +101,10 @@ class SerendipityConfiguration(
     fun serendipityRoute(builder: RouteLocatorBuilder): RouteLocator {
         val routes = builder.routes()
         val target = upstream ?: return routes.build()
+        val anonymous = requireNotNull(identity)
         return routes.route("devhub-serendipity") { route ->
             route.predicate(::matches)
-                .filters { it.filter { exchange, _ -> generate(exchange, target) } }
+                .filters { it.filter { exchange, _ -> generate(exchange, target, anonymous) } }
                 .uri(target)
         }.build()
     }
@@ -126,13 +120,14 @@ class SerendipityConfiguration(
             (':' !in authority || (port.all { it in '0'..'9' } && port.toIntOrNull() in 1..65_535))
     }
 
-    private fun generate(exchange: ServerWebExchange, target: URI): Mono<Void> {
+    private fun generate(exchange: ServerWebExchange, target: URI, anonymous: SerendipityIdentity): Mono<Void> {
         val headers = exchange.request.headers
         val response = exchange.response.headers
         setCacheHeaders(response)
         if (headers[HttpHeaders.ORIGIN] != listOf(origin)) return complete(exchange, HttpStatus.FORBIDDEN)
 
         response.accessControlAllowOrigin = origin
+        response.accessControlAllowCredentials = true
         response.accessControlExposeHeaders = listOf(HttpHeaders.RETRY_AFTER)
         if (exchange.request.method != HttpMethod.POST) {
             response.allow = setOf(HttpMethod.POST, HttpMethod.OPTIONS)
@@ -144,9 +139,7 @@ class SerendipityConfiguration(
         ) {
             return complete(exchange, HttpStatus.BAD_REQUEST)
         }
-        val address = (nativeRequest(exchange).connectionRemoteAddress() as? InetSocketAddress)?.address
-            ?: return complete(exchange, HttpStatus.SERVICE_UNAVAILABLE)
-        val clientId = Mac.getInstance(HMAC).apply { init(key) }.doFinal(address.address)
+        val peer = (nativeRequest(exchange).connectionRemoteAddress() as? InetSocketAddress)?.address
         return DataBufferUtils.join(exchange.request.body, REQUEST_LIMIT)
             .map { buffer ->
                 try {
@@ -159,9 +152,11 @@ class SerendipityConfiguration(
             .onErrorResume(DataBufferLimitException::class.java) { Mono.empty() }
             .defaultIfEmpty(ByteArray(0))
             .flatMap { body ->
-                if (body.isEmpty()) complete(exchange, HttpStatus.BAD_REQUEST)
-                else forward(target, HexFormat.of().formatHex(clientId), body)
-                    .flatMap { respond(exchange, it) }
+                if (body.isEmpty()) return@flatMap complete(exchange, HttpStatus.BAD_REQUEST)
+                val browserId = anonymous.browserId(headers[HttpHeaders.COOKIE].orEmpty())
+                if (browserId == null) exchange.response.addCookie(anonymous.issueCookie())
+                val ipId = anonymous.ipId(peer, headers["CF-Connecting-IP"].orEmpty(), headers.containsHeader("CF-Worker"))
+                forward(target, browserId, ipId, body).flatMap { respond(exchange, it) }
             }
     }
 
@@ -179,27 +174,34 @@ class SerendipityConfiguration(
             return complete(exchange, HttpStatus.FORBIDDEN)
         }
         response.accessControlAllowOrigin = origin
+        response.accessControlAllowCredentials = true
         response.accessControlAllowMethods = listOf(HttpMethod.POST)
         response.accessControlAllowHeaders = listOf(HttpHeaders.CONTENT_TYPE)
         return complete(exchange, HttpStatus.OK)
     }
 
-    private fun forward(target: URI, clientId: String, body: ByteArray): Mono<Result> =
+    private fun forward(target: URI, browserId: String?, ipId: String?, body: ByteArray): Mono<Result> =
         client.post().uri(target.resolve(SERENDIPITY_PATH))
             .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON)
-            .header(SERENDIPITY_CLIENT_HEADER, clientId)
+            .headers { headers ->
+                browserId?.let { headers.set(SERENDIPITY_CLIENT_HEADER, it) }
+                ipId?.let { headers.set(SERENDIPITY_IP_HEADER, it) }
+            }
             .bodyValue(body)
             .exchangeToMono { upstream ->
-                when (upstream.statusCode()) {
-                    HttpStatus.OK -> {
+                when (val status = upstream.statusCode()) {
+                    HttpStatus.OK, HttpStatus.SERVICE_UNAVAILABLE -> {
                         if (upstream.headers().contentType().orElse(null)?.toString()?.let(::isJson) != true) {
                             Mono.just(unavailable)
-                        } else upstream.bodyToMono(ByteArray::class.java).map(::success).defaultIfEmpty(unavailable)
+                        } else upstream.bodyToMono(ByteArray::class.java).map { bytes ->
+                            if (status == HttpStatus.OK) success(bytes) else disabled(bytes)
+                        }.defaultIfEmpty(unavailable)
                     }
                     HttpStatus.BAD_REQUEST -> Mono.just(Result(HttpStatus.BAD_REQUEST))
+                    HttpStatus.PRECONDITION_REQUIRED -> Mono.just(Result(HttpStatus.PRECONDITION_REQUIRED))
                     HttpStatus.TOO_MANY_REQUESTS -> {
                         val retryAfter = upstream.headers().header(HttpHeaders.RETRY_AFTER).singleOrNull()
-                            ?.takeIf { it.matches(Regex("[1-9][0-9]?")) && it.toInt() <= 60 }
+                            ?.takeIf { RETRY_AFTER.matches(it) && it.toInt() <= MAX_RETRY_AFTER }
                         Mono.just(Result(HttpStatus.TOO_MANY_REQUESTS, retryAfter))
                     }
                     else -> Mono.just(unavailable)
@@ -215,6 +217,9 @@ class SerendipityConfiguration(
         }
         return Result(HttpStatus.OK, body = json.writeValueAsBytes(fields))
     }
+
+    private fun disabled(body: ByteArray): Result =
+        if (json.readTree(body).path("code").stringValue() == DISABLED_CODE) disabledResponse else unavailable
 
     private fun isJson(value: String): Boolean = runCatching {
         val type = MediaType.parseMediaType(value)
@@ -250,11 +255,15 @@ class SerendipityConfiguration(
     private data class Result(val status: HttpStatus, val retryAfter: String? = null, val body: ByteArray? = null)
 
     private companion object {
-        const val HMAC = "HmacSHA256"
         const val REQUEST_LIMIT = 1_024
+        const val MAX_RETRY_AFTER = 31 * 24 * 60 * 60
+        const val DISABLED_CODE = "serendipity_disabled"
+        val RETRY_AFTER = Regex("[1-9][0-9]{0,6}")
         val unavailable = Result(HttpStatus.SERVICE_UNAVAILABLE)
+        val disabledResponse = Result(HttpStatus.SERVICE_UNAVAILABLE, body = """{"code":"$DISABLED_CODE"}""".toByteArray())
     }
 }
 
 internal const val SERENDIPITY_PATH = "/api/devhub/lab/serendipity/ideas"
 internal const val SERENDIPITY_CLIENT_HEADER = "X-Devhub-Serendipity-Client"
+internal const val SERENDIPITY_IP_HEADER = "X-Devhub-Serendipity-IP"

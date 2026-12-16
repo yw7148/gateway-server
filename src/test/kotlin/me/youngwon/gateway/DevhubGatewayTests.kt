@@ -55,6 +55,21 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @Test
+    fun `unset Serendipity signing key blocks all generator traffic without disabling DevHub routes`() {
+        client.post().uri(SERENDIPITY_PATH).header(HttpHeaders.ORIGIN, ORIGIN)
+            .header(SERENDIPITY_CLIENT_HEADER, "1".repeat(64))
+            .header(SERENDIPITY_IP_HEADER, "2".repeat(64))
+            .header("CF-Connecting-IP", "203.0.113.8")
+            .contentType(MediaType.APPLICATION_JSON).bodyValue("""{"keywords":["leaves","paper","glass"]}""")
+            .exchange().expectStatus().isUnauthorized
+            .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        assertThat(devhubRequest.get()).isNull()
+
+        client.get().uri("/healthz").exchange().expectStatus().isOk
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/healthz"))
+    }
+
+    @Test
     fun `admin can read summary and tasks and submit tasks with original paths and body`() {
         val jwt = token(subject = "google:admin", roles = listOf("USER", "ADMIN"))
         client.get().uri("/api/summary?view=short")
@@ -421,7 +436,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             registry.add("gateway.portfolio.base-url") { issuer }
             registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
             registry.add("gateway.devhub.mcp-owner-subject") { OWNER }
-            registry.add("gateway.devhub.serendipity-client-key") { "10".repeat(32) }
+            registry.add("gateway.devhub.serendipity-client-key") { "" }
         }
 
         @JvmStatic
