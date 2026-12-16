@@ -5,7 +5,9 @@ import io.netty.resolver.AbstractAddressResolver
 import io.netty.resolver.AddressResolverGroup
 import io.netty.util.concurrent.EventExecutor
 import io.netty.util.concurrent.Promise
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
@@ -13,6 +15,7 @@ import java.time.Duration
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
@@ -20,13 +23,20 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.test.system.CapturedOutput
 import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Import
+import org.springframework.core.Ordered
+import org.springframework.core.annotation.Order
+import org.springframework.core.io.buffer.DataBuffer
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest
 import org.springframework.mock.web.server.MockServerWebExchange
 import org.springframework.test.annotation.DirtiesContext
@@ -34,6 +44,7 @@ import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.convention.TestBean
 import org.springframework.test.web.reactive.server.WebTestClient
+import org.springframework.web.server.WebFilter
 import reactor.core.publisher.Flux
 import reactor.core.publisher.Mono
 import reactor.core.publisher.SignalType
@@ -42,6 +53,7 @@ import reactor.netty.http.server.HttpServerResponse
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ExtendWith(OutputCaptureExtension::class)
+@Import(EthosRewriteGatewayTests.BodySubscriptionProbe::class)
 class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     @TestBean(methodName = "ethosLoopbackGateway", enforceOverride = true)
     private lateinit var ethosRewriteGateway: EthosRewriteGateway
@@ -55,6 +67,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     fun reset() {
         requests.clear()
         cancelled.clear()
+        bodySubscriptions.set(0)
         reply.set(::success)
     }
 
@@ -156,17 +169,39 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     }
 
     @Test
-    fun `limits declared bytes before authentication and streamed bytes after authentication`() {
+    fun `limits streamed bytes after authentication`() {
         val within = INPUT + " ".repeat(2048 - INPUT.toByteArray().size)
         post(within).expectStatus().isOk
-        postRaw(body = within, chunked = true).assertStatus(200)
+        val response = postRaw(body = within, chunked = true)
+        response.assertStatus(200)
+        assertThat(response.body).isEqualTo(SUCCESS)
         assertThat(takeRequest().body.toByteArray()).hasSize(2048)
         assertThat(takeRequest().body.toByteArray()).hasSize(2048)
 
-        val over = "$within "
-        post(over, headers = { remove(HttpHeaders.AUTHORIZATION) }).expectStatus().isEqualTo(413)
-        postRaw(body = over, chunked = true, token = null).assertStatus(401)
-        postRaw(body = over, chunked = true).assertStatus(413)
+        postRaw(body = "$within ", chunked = true).assertError(413)
+        assertThat(bodySubscriptions.get()).isEqualTo(3)
+        assertThat(requests).isEmpty()
+    }
+
+    @Test
+    fun `rejects an excessive declared length before authentication or body subscription`() {
+        openSocket().use { socket ->
+            writePartialRequest(socket, token = null, framingHeader = "Content-Length: 2049", bodyPrefix = "")
+            readRawResponse(socket).assertError(413)
+        }
+        assertThat(bodySubscriptions.get()).isZero()
+        assertThat(requests).isEmpty()
+    }
+
+    @Test
+    fun `returns a complete authentication error before subscribing to an unfinished chunked body`() {
+        for (prefix in listOf("", "8\r\n{")) {
+            openSocket().use { socket ->
+                writePartialRequest(socket, token = null, framingHeader = "Transfer-Encoding: chunked", bodyPrefix = prefix)
+                readRawResponse(socket).assertError(401)
+            }
+        }
+        assertThat(bodySubscriptions.get()).isZero()
         assertThat(requests).isEmpty()
     }
 
@@ -174,7 +209,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     fun `bounds a stalled client body before using the upstream`() {
         openSocket().use { socket ->
             writePartialRequest(socket)
-            readRawResponse(socket).assertStatus(408)
+            readRawResponse(socket).assertError(408)
         }
         assertThat(requests).isEmpty()
     }
@@ -185,14 +220,15 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         try {
             post().expectStatus().isOk
             assertThat(takeRequest().path).isEqualTo(EthosRewriteGateway.INTERNAL_PATH)
-            sockets.forEach { readRawResponse(it).assertStatus(401) }
+            sockets.forEach { readRawResponse(it).assertError(401) }
         } finally {
             sockets.forEach(Socket::close)
         }
         openSocket().use { socket ->
             writePartialRequest(socket, clientId = "invalid")
-            readRawResponse(socket).assertStatus(400)
+            readRawResponse(socket).assertError(400)
         }
+        assertThat(bodySubscriptions.get()).isEqualTo(1)
         assertThat(requests).isEmpty()
     }
 
@@ -344,13 +380,19 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
 
     private fun openSocket() = Socket("127.0.0.1", port).apply { soTimeout = 5000 }
 
-    private fun writePartialRequest(socket: Socket, token: String? = SERVICE_TOKEN, clientId: String = CLIENT_ID) {
+    private fun writePartialRequest(
+        socket: Socket,
+        token: String? = SERVICE_TOKEN,
+        clientId: String = CLIENT_ID,
+        framingHeader: String = "Content-Length: 2048",
+        bodyPrefix: String = "{",
+    ) {
         val headers = buildString {
             append("POST $PATH HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n")
-            append("Content-Type: application/json\r\nContent-Length: 2048\r\n")
+            append("Content-Type: application/json\r\n$framingHeader\r\n")
             append("X-Ethos-Client: $clientId\r\n")
             if (token != null) append("Authorization: Bearer $token\r\n")
-            append("\r\n{")
+            append("\r\n$bodyPrefix")
         }
         socket.getOutputStream().write(headers.toByteArray())
     }
@@ -367,8 +409,34 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     }
 
     private fun readRawResponse(socket: Socket): RawResponse {
-        val wire = socket.getInputStream().readBytes().toString(Charsets.UTF_8)
-        return RawResponse(wire.substringBefore("\r\n").split(' ')[1].toInt(), wire)
+        val input = BufferedInputStream(socket.getInputStream())
+        val statusLine = input.readHttpLine().split(' ', limit = 3)
+        check(statusLine.size == 3 && statusLine[0] == "HTTP/1.1") { "Invalid HTTP response status line" }
+        val headers = HttpHeaders()
+        generateSequence { input.readHttpLine().takeIf(String::isNotEmpty) }.forEach { line ->
+            val colon = line.indexOf(':')
+            check(colon > 0) { "Invalid HTTP response header" }
+            headers.add(line.substring(0, colon), line.substring(colon + 1).trim())
+        }
+        check(!headers.containsHeader(HttpHeaders.TRANSFER_ENCODING)) { "Expected Content-Length framing" }
+        val length = headers[HttpHeaders.CONTENT_LENGTH]?.singleOrNull()?.toIntOrNull()
+        check(length != null && length >= 0) { "Expected one valid Content-Length" }
+        val body = input.readNBytes(length)
+        assertThat(body).describedAs("complete Content-Length response body").hasSize(length)
+        return RawResponse(statusLine[1].toInt(), headers, body.toString(Charsets.UTF_8))
+    }
+
+    private fun InputStream.readHttpLine(): String {
+        val bytes = ByteArrayOutputStream()
+        while (true) {
+            val next = read()
+            check(next >= 0 && next != '\n'.code) { "Incomplete HTTP response line" }
+            if (next == '\r'.code) {
+                check(read() == '\n'.code) { "Expected CRLF in HTTP response" }
+                return bytes.toString(Charsets.ISO_8859_1)
+            }
+            bytes.write(next)
+        }
     }
 
     private fun writeRequest(
@@ -406,10 +474,32 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
 
     private fun takeRequest() = checkNotNull(requests.poll(4, SECONDS)) { "missing loopback request" }
 
-    private class RawResponse(val status: Int, val wire: String) {
+    private class RawResponse(val status: Int, val headers: HttpHeaders, val body: String) {
         fun assertStatus(expected: Int) {
             assertThat(status).isEqualTo(expected)
-            assertThat(wire).containsIgnoringCase("Cache-Control: no-store")
+            assertThat(headers.cacheControl).isEqualTo("no-store")
+            assertThat(headers.contentType).isEqualTo(MediaType.APPLICATION_JSON)
+        }
+
+        fun assertError(expected: Int) {
+            assertStatus(expected)
+            assertThat(body).isEqualTo(ERROR)
+        }
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    class BodySubscriptionProbe {
+        @Bean
+        @Order(Ordered.HIGHEST_PRECEDENCE)
+        fun observeEthosBodySubscriptions(): WebFilter = WebFilter { exchange, chain ->
+            if (exchange.request.uri.rawPath != PATH) return@WebFilter chain.filter(exchange)
+            val request = object : ServerHttpRequestDecorator(exchange.request) {
+                override fun getBody(): Flux<DataBuffer> = Flux.defer {
+                    bodySubscriptions.incrementAndGet()
+                    super.getBody()
+                }
+            }
+            chain.filter(exchange.mutate().request(request).build())
         }
     }
 
@@ -429,6 +519,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         private const val ERROR = """{"error":"ethos_rewrite_failed"}"""
         private val homeOrigin = URI.create(EthosRewriteGateway.HOME_ORIGIN)
         private val requests = LinkedBlockingQueue<UpstreamRequest>()
+        private val bodySubscriptions = AtomicInteger()
         private val cancelled = LinkedBlockingQueue<SignalType>()
         private val reply = AtomicReference<(HttpServerResponse) -> Mono<Void>>(::success)
         private val upstream = HttpServer.create().host("127.0.0.1").port(0).handle { request, response ->
