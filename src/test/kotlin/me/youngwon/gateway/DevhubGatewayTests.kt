@@ -49,8 +49,21 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
             .header("X-User-Id", OWNER)
             .header(MCP_SUBJECT_HEADER, OWNER)
+            .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
             .exchange().expectStatus().isOk
             .expectBody().json("[]")
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/healthz"))
+    }
+
+    @Test
+    fun `Ethos is closed for an unapproved DevHub origin even with valid service credentials`() {
+        client.post().uri(EthosRewriteGateway.PUBLIC_PATH)
+            .header(HttpHeaders.HOST, DEVHUB_HOST)
+            .headers { it.setBearerAuth("a".repeat(64)) }
+            .exchange().expectStatus().isNotFound
+            .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+        assertThat(devhubRequest.get()).isNull()
+        client.get().uri("/healthz").exchange().expectStatus().isOk
         assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/healthz"))
     }
 
@@ -82,6 +95,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             .header(HttpHeaders.ORIGIN, ORIGIN).headers { it.setBearerAuth(jwt) }
             .header("X-User-Id", "ignored")
             .header(MCP_SUBJECT_HEADER, OWNER)
+            .header(MCP_SCOPES_HEADER.lowercase(), MCP_ALL_SCOPES)
             .exchange().expectStatus().isOk
             .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
             .expectBody().json("""[{"id":42,"messages":[{"content":"fixture-only"}]}]""")
@@ -103,6 +117,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             .header(HttpHeaders.ORIGIN, ORIGIN)
             .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
             .header("X-User-Id", OWNER)
+            .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
             .exchange().expectStatus().isOk
             .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
             .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
@@ -248,11 +263,14 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             val response = client.method(method).uri(MCP_METADATA_PATH)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
                 .header("X-User-Id", OWNER).header(MCP_SUBJECT_HEADER, OWNER)
+                .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
                 .exchange().expectStatus().isOk
                 .expectHeader().contentType(MediaType.APPLICATION_JSON)
             if (method == HttpMethod.GET) {
                 response.expectBody().jsonPath("$.resource").isEqualTo(MCP_RESOURCE)
-                    .jsonPath("$.scopes_supported[0]").isEqualTo(MCP_READ_SCOPE)
+                    .jsonPath("$.scopes_supported").value<List<String>> {
+                        assertThat(it).containsExactlyInAnyOrder(MCP_READ_SCOPE, MCP_WRITE_SCOPE, MCP_PUBLISH_SCOPE)
+                    }
             } else response.expectBody().isEmpty
             assertThat(devhubRequest.get()).isEqualTo(Request(method.name(), MCP_METADATA_PATH))
         }
@@ -261,12 +279,13 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     @Test
     fun `MCP requires a valid token intended exclusively for the MCP resource`() {
         client.post().uri("/mcp").header(MCP_SUBJECT_HEADER, OWNER)
+            .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
             .exchange().expectStatus().isUnauthorized
-            .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer $MCP_CHALLENGE")
+            .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer $MCP_DISCOVERY_CHALLENGE")
 
         val tokens = listOf(
             "invalid-fixture-token",
-            token(roles = listOf("ADMIN"), scope = MCP_READ_SCOPE),
+            token(roles = listOf("ADMIN"), scope = MCP_ALL_SCOPES),
             token(audience = MCP_RESOURCE, additionalAudiences = listOf("devhub-api"), roles = listOf("ADMIN"), scope = MCP_READ_SCOPE),
             token(audience = "$MCP_RESOURCE/", roles = listOf("ADMIN"), scope = MCP_READ_SCOPE),
             token(audience = MCP_RESOURCE, issuer = "$issuer/other", roles = listOf("ADMIN"), scope = MCP_READ_SCOPE),
@@ -278,7 +297,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         for (jwt in tokens) {
             client.get().uri("/mcp").headers { it.setBearerAuth(jwt) }
                 .exchange().expectStatus().isUnauthorized
-                .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\", $MCP_CHALLENGE")
+                .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\", $MCP_DISCOVERY_CHALLENGE")
         }
         assertThat(devhubRequest.get()).isNull()
     }
@@ -292,8 +311,10 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
                 .expectHeader().doesNotExist(HttpHeaders.WWW_AUTHENTICATE)
         }
 
-        for (scope in listOf(null, "devhub:drafts:write", "$MCP_READ_SCOPE:extra")) {
+        for (scope in listOf(null, "$MCP_WRITE_SCOPE $MCP_PUBLISH_SCOPE", "$MCP_READ_SCOPE:extra",
+            "$MCP_READ_SCOPE\t$MCP_WRITE_SCOPE", listOf(MCP_READ_SCOPE))) {
             client.post().uri("/mcp").headers { it.setBearerAuth(mcpToken(scope = scope)) }
+                .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
                 .exchange().expectStatus().isForbidden
                 .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", $MCP_CHALLENGE")
         }
@@ -301,25 +322,27 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @Test
-    fun `MCP forwards JSON RPC with only the verified subject and preserves the upstream response`() {
+    fun `MCP forwards JSON RPC with the verified subject and read scope and preserves the upstream response`() {
         val jwt = mcpToken()
         val body = """{"jsonrpc":"2.0","method":"tools/list","id":1}"""
         client.post().uri("/mcp?fixture=1").headers { it.setBearerAuth(jwt) }
             .header(HttpHeaders.ORIGIN, MCP_ORIGIN)
             .header("X-User-Id", "ignored")
             .header(MCP_SUBJECT_HEADER.lowercase(), "google:other", OWNER)
+            .header(MCP_SCOPES_HEADER.lowercase(), MCP_ALL_SCOPES, MCP_PUBLISH_SCOPE)
             .header("MCP-Protocol-Version", "2025-11-25")
             .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
             .exchange().expectStatus().isOk
             .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
             .expectBody().json("""{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}""")
         assertThat(devhubRequest.get()).isEqualTo(Request("POST", "/mcp?fixture=1", body,
-            mcpSubjects = listOf(OWNER), mcpProtocolVersion = "2025-11-25"))
+            mcpSubjects = listOf(OWNER), mcpScopes = listOf(MCP_READ_SCOPE), mcpProtocolVersion = "2025-11-25"))
 
         client.get().uri("/mcp").headers { it.setBearerAuth(jwt) }
             .exchange().expectStatus().isEqualTo(405)
             .expectHeader().valueEquals(HttpHeaders.ALLOW, "POST")
-        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/mcp", mcpSubjects = listOf(OWNER)))
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", "/mcp",
+            mcpSubjects = listOf(OWNER), mcpScopes = listOf(MCP_READ_SCOPE)))
 
         devhubRequest.set(null)
         client.get().uri("/api/summary").headers { it.setBearerAuth(jwt) }
@@ -328,6 +351,24 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
                 assertThat(it).startsWith("Bearer error=\"invalid_token\"").doesNotContain("resource_metadata")
             }
         assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `MCP forwards only granted scopes regardless of claim order`() {
+        val scopes = mapOf(
+            "$MCP_WRITE_SCOPE $MCP_READ_SCOPE unrelated $MCP_PUBLISH_SCOPE:extra" to "$MCP_READ_SCOPE $MCP_WRITE_SCOPE",
+            "$MCP_PUBLISH_SCOPE $MCP_READ_SCOPE" to "$MCP_READ_SCOPE $MCP_PUBLISH_SCOPE",
+            "$MCP_PUBLISH_SCOPE $MCP_WRITE_SCOPE $MCP_READ_SCOPE $MCP_WRITE_SCOPE" to MCP_ALL_SCOPES,
+        )
+        val body = """{"jsonrpc":"2.0","method":"tools/list","id":1}"""
+        for ((claim, forwarded) in scopes) {
+            client.post().uri("/mcp").headers { it.setBearerAuth(mcpToken(scope = claim)) }
+                .header(MCP_SCOPES_HEADER, MCP_ALL_SCOPES)
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
+                .exchange().expectStatus().isOk
+            assertThat(devhubRequest.get()).isEqualTo(Request("POST", "/mcp", body,
+                mcpSubjects = listOf(OWNER), mcpScopes = listOf(forwarded)))
+        }
     }
 
     @Test
@@ -386,7 +427,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         assertThat(devhubRequest.get()).isNull()
     }
 
-    private fun mcpToken(subject: String = OWNER, roles: List<String> = listOf("ADMIN"), scope: String? = MCP_READ_SCOPE) =
+    private fun mcpToken(subject: String = OWNER, roles: List<String> = listOf("ADMIN"), scope: Any? = MCP_READ_SCOPE) =
         token(subject = subject, audience = MCP_RESOURCE, roles = roles, scope = scope)
 
     private fun token(
@@ -396,7 +437,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         expiry: Instant? = Instant.now().plusSeconds(300),
         roles: List<String> = listOf("USER"),
         key: RSAKey = signingKey,
-        scope: String? = null,
+        scope: Any? = null,
         additionalAudiences: List<String> = emptyList(),
     ): String {
         val claims = JWTClaimsSet.Builder().subject(subject).issuer(issuer).audience(listOf(audience) + additionalAudiences)
@@ -408,7 +449,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     private data class Request(
         val method: String, val path: String, val body: String = "",
         val hasAuthorization: Boolean = false, val userIds: List<String> = emptyList(),
-        val mcpSubjects: List<String> = emptyList(), val mcpProtocolVersion: String? = null,
+        val mcpSubjects: List<String> = emptyList(), val mcpScopes: List<String> = emptyList(),
+        val mcpProtocolVersion: String? = null,
     )
 
     companion object {
@@ -420,8 +462,14 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         private const val MCP_RESOURCE = "$MCP_ORIGIN/mcp"
         private const val MCP_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
         private const val MCP_READ_SCOPE = "devhub:drafts:read"
+        private const val MCP_WRITE_SCOPE = "devhub:drafts:write"
+        private const val MCP_PUBLISH_SCOPE = "devhub:drafts:publish"
+        private const val MCP_ALL_SCOPES = "$MCP_READ_SCOPE $MCP_WRITE_SCOPE $MCP_PUBLISH_SCOPE"
         private const val MCP_SUBJECT_HEADER = "X-Devhub-Mcp-Subject"
+        private const val MCP_SCOPES_HEADER = "X-Devhub-Mcp-Scopes"
         private const val MCP_CHALLENGE = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_READ_SCOPE\""
+        private const val MCP_DISCOVERY_CHALLENGE =
+            "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_ALL_SCOPES\""
         private val signingKey = RSAKeyGenerator(2048).keyID("devhub-fixture").generate()
         private val devhubRequest = AtomicReference<Request?>()
         private val portfolioRequest = AtomicReference<Request?>()
@@ -437,6 +485,8 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
             registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
             registry.add("gateway.devhub.mcp-owner-subject") { OWNER }
             registry.add("gateway.devhub.serendipity-client-key") { "" }
+            registry.add("gateway.devhub.ethos.service-token") { "a".repeat(64) }
+            registry.add("gateway.devhub.ethos.internal-token") { "b".repeat(64) }
         }
 
         @JvmStatic
@@ -455,6 +505,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
                         exchange.requestHeaders.containsKey(HttpHeaders.AUTHORIZATION),
                         exchange.requestHeaders.get("X-User-Id").orEmpty(),
                         exchange.requestHeaders.get(MCP_SUBJECT_HEADER).orEmpty(),
+                        exchange.requestHeaders.get(MCP_SCOPES_HEADER).orEmpty(),
                         exchange.requestHeaders.getFirst("MCP-Protocol-Version")))
                     if (exchange.requestURI.path == "/mcp" && exchange.requestMethod == "GET") {
                         exchange.responseHeaders.set(HttpHeaders.ALLOW, "POST")
@@ -462,7 +513,7 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
                         return@createContext
                     }
                     val body = when (exchange.requestURI.path) {
-                        MCP_METADATA_PATH -> """{"resource":"$MCP_RESOURCE","authorization_servers":["$issuer"],"scopes_supported":["$MCP_READ_SCOPE"],"bearer_methods_supported":["header"]}"""
+                        MCP_METADATA_PATH -> """{"resource":"$MCP_RESOURCE","authorization_servers":["$issuer"],"scopes_supported":["$MCP_READ_SCOPE","$MCP_WRITE_SCOPE","$MCP_PUBLISH_SCOPE"],"bearer_methods_supported":["header"]}"""
                         "/mcp" -> """{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"""
                         "/api/summary" -> """{"recent":[{"id":42,"state":"completed"}]}"""
                         "/api/tasks" -> if (exchange.requestMethod == "GET") """[{"id":42,"messages":[{"content":"fixture-only"}]}]""" else "[]"

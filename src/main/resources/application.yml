@@ -19,6 +19,7 @@ spring:
               filters:
                 - RemoveRequestHeader=Authorization
                 - RemoveRequestHeader=X-User-Id
+                - RemoveRequestHeader=X-Ethos-Client
 
 gateway:
   portfolio:
@@ -33,6 +34,9 @@ gateway:
     serendipity-client-key: ${DEVHUB_SERENDIPITY_CLIENT_KEY:}
     serendipity-trusted-proxy-ips: ${DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS:}
     mcp-owner-subject: ${DEVHUB_MCP_OWNER_SUBJECT:}
+    ethos:
+      service-token: ${ETHOS_SERVICE_TOKEN:}
+      internal-token: ${ETHOS_INTERNAL_TOKEN:}
   auth:
     issuer-uri: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}
     jwk-set-uri: ${AUTH_JWK_SET_URI:${gateway.auth.issuer-uri}/oauth2/jwks}

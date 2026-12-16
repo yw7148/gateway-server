@@ -54,8 +54,9 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
     @Test
     fun `the portfolio API receives no identity headers on public paths`() {
         client.get().uri(PUBLIC_PROJECTS_PATH)
-            .headers { it.setBearerAuth("upstream-token") }
+            .headers { it.setBearerAuth("b".repeat(64)) }
             .header("x-user-id", "forged-user")
+            .header(EthosRewriteGateway.CLIENT_HEADER, "c".repeat(64))
             .exchange().expectStatus().isOk
 
         assertThat(upstreamRequest.get())
@@ -190,6 +191,7 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
         val authorization: String?,
         val body: String = "",
         val userIds: List<String> = emptyList(),
+        val ethosClients: List<String> = emptyList(),
     )
 
     companion object {
@@ -209,6 +211,7 @@ class PortfolioGatewayTests(@LocalServerPort port: Int) {
                     exchange.requestHeaders.getFirst(HttpHeaders.AUTHORIZATION),
                     exchange.requestBody.bufferedReader().use { it.readText() },
                     exchange.requestHeaders.get("X-User-Id").orEmpty(),
+                    exchange.requestHeaders.get(EthosRewriteGateway.CLIENT_HEADER).orEmpty(),
                 ))
                 exchange.respond("[]")
             }
