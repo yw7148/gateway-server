@@ -1,9 +1,16 @@
 package me.youngwon.gateway
 
 import io.netty.buffer.Unpooled
+import io.netty.resolver.AbstractAddressResolver
+import io.netty.resolver.AddressResolverGroup
+import io.netty.util.concurrent.EventExecutor
+import io.netty.util.concurrent.Promise
 import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URI
 import java.time.Duration
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
@@ -18,9 +25,14 @@ import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest
+import org.springframework.mock.web.server.MockServerWebExchange
+import org.springframework.test.annotation.DirtiesContext
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.convention.TestBean
 import org.springframework.test.web.reactive.server.WebTestClient
 import reactor.core.publisher.Flux
 import reactor.core.publisher.Mono
@@ -31,6 +43,9 @@ import reactor.netty.http.server.HttpServerResponse
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ExtendWith(OutputCaptureExtension::class)
 class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
+    @TestBean(methodName = "ethosLoopbackGateway", enforceOverride = true)
+    private lateinit var ethosRewriteGateway: EthosRewriteGateway
+
     private val client = WebTestClient.bindToServer()
         .baseUrl("http://127.0.0.1:$port")
         .responseTimeout(Duration.ofSeconds(33))
@@ -60,6 +75,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         val actual = takeRequest()
         assertThat(actual.method).isEqualTo("POST")
         assertThat(actual.path).isEqualTo(EthosRewriteGateway.INTERNAL_PATH)
+        assertThat(actual.header(HttpHeaders.HOST).single() == homeOrigin.rawAuthority).isTrue()
         assertThat(actual.body).isEqualTo(INPUT)
         assertThat(actual.header(HttpHeaders.AUTHORIZATION)).containsExactly("Bearer $INTERNAL_TOKEN")
         assertThat(actual.header(EthosRewriteGateway.CLIENT_HEADER)).containsExactly(CLIENT_ID)
@@ -95,6 +111,36 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     }
 
     @Test
+    fun `origin variants or incomplete keys close the route before reading the body`() {
+        fun assertClosed(origin: URI, service: String, internal: String) {
+            val gateway = EthosRewriteGateway(origin, service, internal)
+            val request = MockServerHttpRequest.post("https://$HOST$PATH").header(HttpHeaders.HOST, HOST)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer $SERVICE_TOKEN").header(EthosRewriteGateway.CLIENT_HEADER, CLIENT_ID)
+                .body(Flux.defer { throw AssertionError("Closed Ethos route subscribed to the request body") })
+            val exchange = MockServerWebExchange.from(request)
+
+            gateway.filter(exchange) { Mono.error(AssertionError("Closed Ethos route fell through")) }
+                .block(Duration.ofSeconds(1))
+            assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.NOT_FOUND)
+            assertThat(exchange.response.headers.cacheControl).isEqualTo("no-store")
+        }
+
+        val otherScheme = if (homeOrigin.scheme == "http") "https" else "http"
+        val otherPort = if (homeOrigin.port == 65535) 65534 else homeOrigin.port + 1
+        val variants = listOf(
+            URI("$otherScheme://${homeOrigin.rawAuthority}"),
+            URI("${homeOrigin.scheme}://${homeOrigin.host}:$otherPort"),
+            URI("${homeOrigin.scheme}://${homeOrigin.host}.:${homeOrigin.port}"),
+            URI("$homeOrigin/"),
+            URI("http://127.0.0.1:80"),
+        )
+        variants.forEach { assertClosed(it, SERVICE_TOKEN, INTERNAL_TOKEN) }
+        assertClosed(homeOrigin, "", INTERNAL_TOKEN)
+        assertClosed(homeOrigin, SERVICE_TOKEN, "")
+        assertClosed(homeOrigin, SERVICE_TOKEN, SERVICE_TOKEN)
+    }
+
+    @Test
     fun `requires the independent service token and single well formed request headers`() {
         post(headers = { remove(HttpHeaders.AUTHORIZATION) }).expectStatus().isUnauthorized
         post(headers = { setBearerAuth(INTERNAL_TOKEN) }).expectStatus().isUnauthorized
@@ -110,7 +156,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     }
 
     @Test
-    fun `limits declared and streamed UTF-8 bytes before authenticating`() {
+    fun `limits declared bytes before authentication and streamed bytes after authentication`() {
         val within = INPUT + " ".repeat(2048 - INPUT.toByteArray().size)
         post(within).expectStatus().isOk
         postRaw(body = within, chunked = true).assertStatus(200)
@@ -119,19 +165,51 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
 
         val over = "$within "
         post(over, headers = { remove(HttpHeaders.AUTHORIZATION) }).expectStatus().isEqualTo(413)
-        postRaw(body = over, chunked = true, token = null).assertStatus(413)
+        postRaw(body = over, chunked = true, token = null).assertStatus(401)
+        postRaw(body = over, chunked = true).assertStatus(413)
         assertThat(requests).isEmpty()
     }
 
     @Test
     fun `bounds a stalled client body before using the upstream`() {
         openSocket().use { socket ->
-            val headers = "POST $PATH HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n" +
-                "Content-Type: application/json\r\nContent-Length: 2048\r\n\r\n{"
-            socket.getOutputStream().write(headers.toByteArray())
+            writePartialRequest(socket)
             readRawResponse(socket).assertStatus(408)
         }
         assertThat(requests).isEmpty()
+    }
+
+    @Test
+    fun `rejects forged credentials and invalid client headers without reading a partial body`() {
+        val sockets = (1..16).map { openSocket().also { writePartialRequest(it, token = null) } }
+        try {
+            post().expectStatus().isOk
+            assertThat(takeRequest().path).isEqualTo(EthosRewriteGateway.INTERNAL_PATH)
+            sockets.forEach { readRawResponse(it).assertStatus(401) }
+        } finally {
+            sockets.forEach(Socket::close)
+        }
+        openSocket().use { socket ->
+            writePartialRequest(socket, clientId = "invalid")
+            readRawResponse(socket).assertStatus(400)
+        }
+        assertThat(requests).isEmpty()
+    }
+
+    @Test
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.AFTER_METHOD)
+    fun `exhausting credential failure budget leaves the authenticated request budget available`() {
+        val callers = Executors.newFixedThreadPool(16)
+        val statuses = try {
+            val attempts = (1..240).map { callers.submit<Int> { postRaw(token = INTERNAL_TOKEN).status } }
+            attempts.map { it.get(8, SECONDS) }
+        } finally {
+            callers.shutdownNow()
+        }
+        assertThat(statuses).contains(401, 503).allMatch { it == 401 || it == 503 }
+        assertThat(requests).isEmpty()
+        post().expectStatus().isOk
+        assertThat(takeRequest().path).isEqualTo(EthosRewriteGateway.INTERNAL_PATH)
     }
 
     @Test
@@ -196,13 +274,15 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         }
         post().expectStatus().isOk.expectHeader().valueEquals(HttpHeaders.CONTENT_LENGTH, "1024")
         for (body in listOf("$SUCCESS${" ".repeat(1024)}", """{"keyword":"fixture","source":"other"}""",
-            """{"keyword":"fixture","source":"qwen","private":"fixture"}""")) {
+            """{"keyword":"fixture","source":"qwen","private":"fixture"}""", "{")) {
             reply.set { response ->
                 response.header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                     .sendString(Flux.just(body.take(10), body.drop(10))).then()
             }
             post().expectStatus().isEqualTo(502).expectBody().json(ERROR)
         }
+        reply.set(::success)
+        post().expectStatus().isOk
     }
 
     @Test
@@ -263,6 +343,17 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
     }.bodyValue(body).exchange()
 
     private fun openSocket() = Socket("127.0.0.1", port).apply { soTimeout = 5000 }
+
+    private fun writePartialRequest(socket: Socket, token: String? = SERVICE_TOKEN, clientId: String = CLIENT_ID) {
+        val headers = buildString {
+            append("POST $PATH HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n")
+            append("Content-Type: application/json\r\nContent-Length: 2048\r\n")
+            append("X-Ethos-Client: $clientId\r\n")
+            if (token != null) append("Authorization: Bearer $token\r\n")
+            append("\r\n{")
+        }
+        socket.getOutputStream().write(headers.toByteArray())
+    }
 
     private fun postRaw(
         body: String = INPUT,
@@ -336,6 +427,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         private const val INPUT = """{"keyword":"표현","prompt":"ethos-fixture-only-input"}"""
         private const val SUCCESS = """{"keyword":"다듬은 표현","source":"qwen"}"""
         private const val ERROR = """{"error":"ethos_rewrite_failed"}"""
+        private val homeOrigin = URI.create(EthosRewriteGateway.HOME_ORIGIN)
         private val requests = LinkedBlockingQueue<UpstreamRequest>()
         private val cancelled = LinkedBlockingQueue<SignalType>()
         private val reply = AtomicReference<(HttpServerResponse) -> Mono<Void>>(::success)
@@ -346,6 +438,32 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
                 if (request.uri() == EthosRewriteGateway.INTERNAL_PATH) reply.get()(response) else success(response)
             }
         }.bindNow()
+
+        private val loopbackResolver = object : AddressResolverGroup<InetSocketAddress>() {
+            override fun newResolver(executor: EventExecutor) = object : AbstractAddressResolver<InetSocketAddress>(executor) {
+                override fun doIsResolved(address: InetSocketAddress): Boolean = !address.isUnresolved
+
+                private fun fixtureAddress(requested: InetSocketAddress): InetSocketAddress {
+                    check(requested.hostString == homeOrigin.host && requested.port == homeOrigin.port) {
+                        "The Ethos transport requested an unexpected destination"
+                    }
+                    return InetSocketAddress("127.0.0.1", upstream.port())
+                }
+
+                override fun doResolve(address: InetSocketAddress, promise: Promise<InetSocketAddress>) {
+                    promise.setSuccess(fixtureAddress(address))
+                }
+
+                override fun doResolveAll(address: InetSocketAddress, promise: Promise<MutableList<InetSocketAddress>>) {
+                    promise.setSuccess(mutableListOf(fixtureAddress(address)))
+                }
+            }
+        }
+
+        @JvmStatic
+        fun ethosLoopbackGateway() = EthosRewriteGateway(
+            homeOrigin, SERVICE_TOKEN, INTERNAL_TOKEN, loopbackResolver,
+        )
 
         private fun success(response: HttpServerResponse): Mono<Void> =
             response.header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
@@ -369,6 +487,7 @@ class EthosRewriteGatewayTests(@param:LocalServerPort private val port: Int) {
         @AfterAll
         fun stop() {
             upstream.disposeNow()
+            loopbackResolver.close()
         }
     }
 }

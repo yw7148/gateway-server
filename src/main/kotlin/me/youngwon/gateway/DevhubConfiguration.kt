@@ -73,8 +73,7 @@ class DevhubConfiguration(
         @Value("\${gateway.devhub.ethos.service-token}") serviceToken: String,
         @Value("\${gateway.devhub.ethos.internal-token}") internalToken: String,
     ): EthosRewriteGateway = EthosRewriteGateway(
-        upstream?.takeIf { host.equals(EthosRewriteGateway.HOST, ignoreCase = true) }
-            ?.resolve(EthosRewriteGateway.INTERNAL_PATH),
+        upstream?.takeIf { host.equals(EthosRewriteGateway.HOST, ignoreCase = true) },
         serviceToken,
         internalToken,
     )
