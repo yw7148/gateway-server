@@ -93,6 +93,8 @@ class DevhubConfiguration(
                         .removeRequestHeader(EthosRewriteGateway.CLIENT_HEADER)
                         .removeRequestHeader(MCP_SUBJECT_HEADER)
                         .removeRequestHeader(MCP_SCOPES_HEADER)
+                        .removeRequestHeader(SERENDIPITY_CLIENT_HEADER)
+                        .removeRequestHeader(SERENDIPITY_IP_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
                         .filter { exchange, chain ->
                             if (!isMcpRequest(exchange)) return@filter chain.filter(exchange)
