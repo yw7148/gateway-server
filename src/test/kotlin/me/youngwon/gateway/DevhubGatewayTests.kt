@@ -56,6 +56,16 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     }
 
     @Test
+    fun `Ethos is closed when its dedicated credentials are absent even with DevHub enabled`() {
+        client.post().uri(EthosRewriteGateway.PUBLIC_PATH)
+            .header(HttpHeaders.HOST, DEVHUB_HOST)
+            .headers { it.setBearerAuth("a".repeat(64)) }
+            .exchange().expectStatus().isNotFound
+            .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
     fun `admin can read summary and tasks and submit tasks with original paths and body`() {
         val jwt = token(subject = "google:admin", roles = listOf("USER", "ADMIN"))
         client.get().uri("/api/summary?view=short")

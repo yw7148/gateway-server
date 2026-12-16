@@ -69,6 +69,17 @@ class DevhubConfiguration(
     }
 
     @Bean
+    fun ethosRewriteGateway(
+        @Value("\${gateway.devhub.ethos.service-token}") serviceToken: String,
+        @Value("\${gateway.devhub.ethos.internal-token}") internalToken: String,
+    ): EthosRewriteGateway = EthosRewriteGateway(
+        upstream?.takeIf { host.equals(EthosRewriteGateway.HOST, ignoreCase = true) }
+            ?.resolve(EthosRewriteGateway.INTERNAL_PATH),
+        serviceToken,
+        internalToken,
+    )
+
+    @Bean
     fun devhubRoutes(builder: RouteLocatorBuilder): RouteLocator {
         val routes = builder.routes()
         val target = upstream ?: return routes.build()
@@ -80,6 +91,7 @@ class DevhubConfiguration(
                 .filters { filters ->
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
                         .removeRequestHeader("X-User-Id")
+                        .removeRequestHeader(EthosRewriteGateway.CLIENT_HEADER)
                         .removeRequestHeader(MCP_SUBJECT_HEADER)
                         .removeRequestHeader(MCP_SCOPES_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
