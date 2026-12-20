@@ -13,18 +13,16 @@ import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.context.DynamicPropertyRegistry
-import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.reactive.server.WebTestClient
 import reactor.core.publisher.Flux
 import reactor.core.publisher.Mono
 import reactor.netty.http.server.HttpServer
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
+class SerendipityGatewayTests {
+    private val port = listener.port
     private val client = WebTestClient.bindToServer()
         .baseUrl("http://127.0.0.1:$port")
-        .defaultHeader(HttpHeaders.HOST, "devhub-api.youngwon.me:$port")
+        .defaultHeader(HttpHeaders.HOST, SERENDIPITY_PUBLIC_HOST)
         .responseTimeout(Duration.ofSeconds(30))
         .build()
 
@@ -135,7 +133,7 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
     @Test
     fun `success keeps the path and isolates the upstream identity and response`() {
         val cookie = issueBrowserCookie()
-        post().header(SERENDIPITY_CLIENT_HEADER, "0".repeat(64), "1".repeat(64))
+        post().header(SERENDIPITY_CLIENT_HEADER, "0".repeat(64))
             .header(SERENDIPITY_IP_HEADER, "2".repeat(64))
             .header(HttpHeaders.AUTHORIZATION, "Bearer client-secret")
             .header(HttpHeaders.COOKIE, "$cookie; session=client-secret")
@@ -143,7 +141,7 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
             .header("X-Devhub-Mcp-Subject", "client-secret")
             .header("Forwarded", "for=203.0.113.4")
             .header("X-Forwarded-For", "203.0.113.4")
-            .header("CF-Connecting-IP", "203.0.113.4")
+            .header("CF-Connecting-IP", "8.8.4.4")
             .header("X-Unneeded", "client-secret")
             .bodyValue(BODY).exchange()
             .expectStatus().isOk
@@ -176,11 +174,10 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
         assertThat(captured.get()?.headers?.get(SERENDIPITY_CLIENT_HEADER)).containsExactly(id)
         assertThat(captured.get()?.headers?.containsHeader(SERENDIPITY_IP_HEADER)).isFalse()
 
+        captured.set(null)
         client.get().uri("/healthz").header(SERENDIPITY_CLIENT_HEADER, "0".repeat(64))
-            .header(SERENDIPITY_IP_HEADER, "2".repeat(64))
-            .exchange().expectStatus().isOk
-        assertThat(captured.get()?.headers?.containsHeader(SERENDIPITY_CLIENT_HEADER)).isFalse()
-        assertThat(captured.get()?.headers?.containsHeader(SERENDIPITY_IP_HEADER)).isFalse()
+            .exchange().expectStatus().isNotFound
+        assertThat(captured.get()).isNull()
     }
 
     @Test
@@ -211,9 +208,9 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
             val sent = requireNotNull(captured.get()).headers
             return sent.getFirst(SERENDIPITY_CLIENT_HEADER) to sent.getFirst(SERENDIPITY_IP_HEADER)
         }
-        val firstPair = send(first, "203.0.113.4")
-        val secondPair = send(second, "203.0.113.4")
-        val movedFirst = send(first, "203.0.113.5")
+        val firstPair = send(first, "8.8.4.4")
+        val secondPair = send(second, "8.8.4.4")
+        val movedFirst = send(first, "8.8.8.8")
         assertThat(firstPair.first).isNotNull().isNotEqualTo(secondPair.first).isEqualTo(movedFirst.first)
         assertThat(firstPair.second).isNotNull().isEqualTo(secondPair.second).isNotEqualTo(movedFirst.second)
     }
@@ -260,7 +257,7 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
         val cookie = issueBrowserCookie()
         upstreamReply.set(Reply(503, "12", """{"code":"serendipity_disabled","message":"private detail"}"""))
 
-        post().header(HttpHeaders.COOKIE, cookie).header("CF-Connecting-IP", "203.0.113.4")
+        post().header(HttpHeaders.COOKIE, cookie).header("CF-Connecting-IP", "8.8.4.4")
             .bodyValue(BODY).exchange().expectStatus().isEqualTo(503)
             .expectHeader().contentType(MediaType.APPLICATION_JSON)
             .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN)
@@ -341,17 +338,17 @@ class SerendipityGatewayTests(@param:LocalServerPort private val port: Int) {
             }
         }.bindNow()
 
-        @JvmStatic
-        @DynamicPropertySource
-        fun configure(registry: DynamicPropertyRegistry) {
-            registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${upstream.port()}" }
-            registry.add("gateway.devhub.serendipity-client-key") { "12".repeat(32) }
-            registry.add("gateway.devhub.serendipity-trusted-proxy-ips") { "127.0.0.1" }
-        }
+        private val handler = SerendipityHandler(SERENDIPITY_PUBLIC_HOST, ORIGIN, false,
+            SerendipityIdentity("12".repeat(32), false),
+            URI.create("http://127.0.0.1:${upstream.port()}"), serendipityClient())
+        private val listener = bindSerendipity("127.0.0.1", 0, handler = handler::handle)
 
         @JvmStatic
         @AfterAll
-        fun stopFixture() = upstream.disposeNow()
+        fun stopFixture() {
+            listener.close()
+            upstream.disposeNow()
+        }
     }
 }
 
@@ -391,3 +388,31 @@ class LocalSerendipityGatewayTests(@param:LocalServerPort private val port: Int)
 }
 
 private const val LOCAL_CLIENT_KEY = "4242424242424242424242424242424242424242424242424242424242424242"
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = [
+        "gateway.devhub.base-url=http://127.0.0.1:1",
+        "gateway.devhub.serendipity-client-key=$LOCAL_CLIENT_KEY",
+        "gateway.devhub.serendipity-trusted-proxy-ips=127.0.0.1",
+    ],
+)
+class OrdinarySerendipityPortTests(@param:LocalServerPort private val port: Int) {
+    @Test
+    fun `signing key and legacy peer settings cannot enable the ordinary port`() {
+        val client = WebTestClient.bindToServer().baseUrl("http://127.0.0.1:$port").build()
+        client.post().uri(SERENDIPITY_PATH).header(HttpHeaders.HOST, SERENDIPITY_PUBLIC_HOST)
+            .header(HttpHeaders.ORIGIN, SERENDIPITY_ORIGIN).header(VISITOR_IP, "8.8.4.4")
+            .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange()
+            .expectStatus().isUnauthorized
+            .expectHeader().doesNotExist(HttpHeaders.SET_COOKIE)
+        client.options().uri(SERENDIPITY_PATH).header(HttpHeaders.HOST, SERENDIPITY_PUBLIC_HOST)
+            .header(HttpHeaders.ORIGIN, SERENDIPITY_ORIGIN)
+            .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "content-type").exchange()
+            .expectStatus().isUnauthorized
+        client.post().uri(SERENDIPITY_PATH).header(HttpHeaders.HOST, "portfolio-api.youngwon.me")
+            .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange()
+            .expectStatus().isNotFound
+    }
+}

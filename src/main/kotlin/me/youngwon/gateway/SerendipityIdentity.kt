@@ -14,28 +14,16 @@ import org.springframework.http.ResponseCookie
 internal class SerendipityIdentity(
     keyHex: String,
     private val local: Boolean,
-    trustedProxyIps: String,
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val key: SecretKeySpec
-    private val proxyAddresses: Set<InetAddress>
-    private val cookieName = if (local) "devhub-serendipity-local" else "__Secure-devhub-serendipity"
+    private val cookieName = if (local) "devhub-serendipity-local" else SERENDIPITY_COOKIE
 
     init {
         require(keyHex.matches(Regex("[0-9a-fA-F]{64}"))) {
             "DEVHUB_SERENDIPITY_CLIENT_KEY must be a 32-byte key in hex."
         }
         key = SecretKeySpec(HEX.parseHex(keyHex), HMAC)
-        require(!local || trustedProxyIps.isBlank()) {
-            "DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS must be unset in the local profile."
-        }
-        proxyAddresses = trustedProxyIps.takeUnless(String::isBlank)?.split(',')?.map { value ->
-            val address = parseAddress(value.trim())
-            require(address != null && !address.isAnyLocalAddress && !address.isMulticastAddress) {
-                "DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS requires exact numeric peer addresses."
-            }
-            address
-        }?.toSet().orEmpty()
     }
 
     fun browserId(cookieHeaders: List<String>): String? {
@@ -61,28 +49,18 @@ internal class SerendipityIdentity(
             .maxAge(COOKIE_TTL).httpOnly(true).secure(!local).sameSite("Strict").build()
     }
 
-    fun ipId(peer: InetAddress?, connectingIp: List<String>, cloudflareWorker: Boolean): String? {
-        val address = if (local) {
-            peer?.takeIf { it.isLoopbackAddress }
-        } else {
-            // Only the dedicated edge peer may supply one edge-overwritten visitor address.
-            if (peer !in proxyAddresses || cloudflareWorker) return null
-            connectingIp.singleOrNull()?.let(::parseAddress)?.takeIf(::isVisitorAddress)
-        } ?: return null
-        return HEX.formatHex(mac("ip-id", address.address))
-    }
+    fun localIpId(peer: InetAddress?): String? =
+        peer?.takeIf { local && it.isLoopbackAddress }?.let(::ipId)
+
+    fun authenticatedIpId(visitor: InetAddress?): String? =
+        visitor?.takeUnless { local }?.let(::ipId)
+
+    private fun ipId(address: InetAddress): String = HEX.formatHex(mac("ip-id", address.address))
 
     private fun mac(domain: String, bytes: ByteArray): ByteArray = Mac.getInstance(HMAC).run {
         init(key)
         update("serendipity-v1:$domain\u0000".toByteArray(Charsets.US_ASCII))
         doFinal(bytes)
-    }
-
-    private fun isVisitorAddress(address: InetAddress): Boolean {
-        val bytes = address.address
-        return !address.isAnyLocalAddress && !address.isLoopbackAddress && !address.isLinkLocalAddress &&
-            !address.isMulticastAddress && address != WORKER_ADDRESS &&
-            (bytes.size != 4 || (bytes[0].toInt() and 0xff) < 240)
     }
 
     private companion object {
@@ -91,12 +69,40 @@ internal class SerendipityIdentity(
         val RANDOM = SecureRandom()
         val COOKIE_TTL: Duration = Duration.ofDays(30)
         val COOKIE_FORMAT = Regex("v1\\.([1-9][0-9]{0,11})\\.([0-9a-f]{64})\\.([0-9a-f]{64})")
-        val NUMERIC_IP = Regex("[0-9a-fA-F:.]{2,45}")
-        val WORKER_ADDRESS = parseAddress("2a06:98c0:3600::103")
-
-        fun parseAddress(value: String): InetAddress? {
-            if (!NUMERIC_IP.matches(value)) return null
-            return NetUtil.createByteArrayFromIpAddressString(value)?.let(InetAddress::getByAddress)
-        }
     }
+}
+
+internal const val SERENDIPITY_COOKIE = "__Secure-devhub-serendipity"
+
+private val NUMERIC_IP = Regex("[0-9a-fA-F:.]{2,45}")
+private val WORKER_ADDRESS = InetAddress.getByAddress(
+    NetUtil.createByteArrayFromIpAddressString("2a06:98c0:3600::103"),
+)
+
+internal fun visitorAddress(value: String): InetAddress? {
+    if (!NUMERIC_IP.matches(value)) return null
+    val bytes = NetUtil.createByteArrayFromIpAddressString(value) ?: return null
+    val address = InetAddress.getByAddress(bytes)
+    if (address.address.size != bytes.size) return null
+    val parts = address.address.map { it.toInt() and 0xff }
+    val (a, b, c) = parts
+    val public = if (parts.size == 4) {
+        when (a) {
+            0, 10, 127, in 224..255 -> false
+            100 -> b !in 64..127
+            169 -> b != 254
+            172 -> b !in 16..31
+            192 -> b != 168 && !(b == 0 && c in setOf(0, 2)) &&
+                !(b == 88 && c == 99) && !(b == 31 && c == 196) &&
+                !(b == 52 && c == 193) && !(b == 175 && c == 48)
+            198 -> b !in 18..19 && !(b == 51 && c == 100)
+            203 -> !(b == 0 && c == 113)
+            else -> true
+        }
+    } else {
+        a in 0x20..0x3f && !(a == 0x20 && b == 1 && (c <= 1 || (c == 0x0d && parts[3] == 0xb8))) &&
+            !(a == 0x20 && b == 2) && !(a == 0x3f && b == 0xff && c < 0x10) &&
+            !(a == 0x26 && b == 0x20 && c == 0 && parts[3] == 0x4f && parts[4] == 0x80 && parts[5] == 0)
+    }
+    return address.takeIf { public && it != WORKER_ADDRESS }
 }
