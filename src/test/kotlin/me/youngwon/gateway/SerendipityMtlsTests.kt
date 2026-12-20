@@ -1,5 +1,6 @@
 package me.youngwon.gateway
 
+import io.netty.handler.ssl.ClientAuth
 import io.netty.handler.ssl.SslContextBuilder
 import io.netty.resolver.AbstractAddressResolver
 import io.netty.resolver.AddressResolverGroup
@@ -211,6 +212,47 @@ class SerendipityMtlsTests {
                 relay(gateway).use { relay ->
                     post(browser(relay), visitor = true).exchange().expectStatus().isEqualTo(503)
                     assertThat(web.calls.get()).isZero()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `only the exact direct root may accompany the Node web server leaf`() {
+        // Matching subjects let the fixture's KeyStore send the chains. Only the DER of the
+        // actual signer is valid, even if a different root is trusted during rotation.
+        val reissued = webCa.reissue(sandbox.resolve("reissued-web-root.crt"), "web-ca")
+        val next = Authority(sandbox.resolve("other-rotation-root"), commonName = "web-ca")
+        val client = mount(sandbox.resolve("web-overlap-client"), gatewayRoot.resolve("egress"),
+            listOf(webCa.cert, next.cert))
+        val tls = SerendipityTls(client).client(GATEWAY_CLIENT_DNS, WEB_DNS)
+        val cases = listOf(
+            listOf(webCa.cert) to true,
+            listOf(next.cert) to false,
+            listOf(reissued) to false,
+            listOf(webCa.cert, next.cert) to false,
+        )
+        for ((index, case) in cases.withIndex()) {
+            val (roots, accepted) = case
+            val chain = Files.writeString(sandbox.resolve("node-chain-$index.crt"),
+                (listOf(webLeaf.resolve("tls.crt")) + roots).joinToString("\n") { Files.readString(it) })
+            val serverTls = SslContextBuilder.forServer(chain.toFile(), webLeaf.resolve("tls.key").toFile())
+                .trustManager(webCa.cert.toFile()).clientAuth(ClientAuth.REQUIRE).build()
+            val calls = AtomicInteger()
+            bindSerendipity("127.0.0.1", 0, serverTls) { exchange ->
+                calls.incrementAndGet()
+                exchange.response.setComplete()
+            }.use { server ->
+                val target = URI.create("https://$WEB_DNS:${server.port}")
+                LoopbackResolver(target).use { resolver ->
+                    val http = serendipityClient(tls, resolver = resolver)
+                    if (accepted) {
+                        assertThat(requestStatus(http, target)).isEqualTo(200)
+                    } else {
+                        assertThatThrownBy { requestStatus(http, target) }
+                            .isInstanceOf(org.springframework.web.reactive.function.client.WebClientRequestException::class.java)
+                    }
+                    assertThat(calls.get()).isEqualTo(if (accepted) 1 else 0)
                 }
             }
         }
@@ -527,7 +569,7 @@ class SerendipityMtlsTests {
         }
     }
 
-    private inner class Authority(private val root: Path, issuer: Authority? = null) {
+    private inner class Authority(private val root: Path, issuer: Authority? = null, commonName: String = root.fileName.toString()) {
         val cert: Path = root.resolve("ca.crt")
         private val key = root.resolve("ca.key")
         private val config = root.resolve("ca.cnf")
@@ -535,7 +577,7 @@ class SerendipityMtlsTests {
             Files.createDirectories(root)
             Files.writeString(config, "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n" +
                 "basicConstraints=critical,CA:true\nkeyUsage=critical,keyCertSign,cRLSign\n")
-            val subject = "/CN=Test ${root.fileName}"
+            val subject = "/CN=Test $commonName"
             if (issuer == null) {
                 openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", subject,
                     "-config", config.toString(), "-days", "3", "-keyout", key.toString(), "-out", cert.toString())
@@ -549,8 +591,8 @@ class SerendipityMtlsTests {
             }
         }
 
-        fun reissue(path: Path): Path {
-            openssl("req", "-new", "-x509", "-key", key.toString(), "-subj", "/CN=Reissued fixture",
+        fun reissue(path: Path, commonName: String = "Reissued fixture"): Path {
+            openssl("req", "-new", "-x509", "-key", key.toString(), "-subj", "/CN=Test $commonName",
                 "-config", config.toString(), "-days", "3", "-out", path.toString())
             return path
         }

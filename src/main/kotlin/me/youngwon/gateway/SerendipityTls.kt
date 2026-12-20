@@ -227,9 +227,16 @@ private class NamedPeerTrust(
     private val usage: String,
 ) : X509ExtendedTrustManager() {
     private fun check(chain: Array<X509Certificate>, expected: String, validate: () -> Unit) {
-        if (usage != expected || chain.size != 1) throw CertificateException("Unexpected Serendipity TLS peer chain or role.")
+        // Node may send the web leaf's root even when tls.crt contains only the leaf.
+        val webChain = name == WEB_DNS && usage == SERVER_AUTH && chain.size == 2
+        if (usage != expected || (chain.size != 1 && !webChain)) {
+            throw CertificateException("Unexpected Serendipity TLS peer chain or role.")
+        }
         checkLeaf(chain[0], name, usage)
-        directIssuer(chain[0], authorities)
+        val issuer = directIssuer(chain[0], authorities)
+        if (webChain && chain[1] != issuer) {
+            throw CertificateException("Unexpected Serendipity web issuer.")
+        }
         validate()
     }
 
