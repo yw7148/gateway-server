@@ -48,9 +48,39 @@ Gateway의 Serendipity 전용 쿠키는 무작위 ID와 서명된 30일 만료 �
 
 Serendipity 요청은 원본 쿠키, 인증 및 전달 헤더를 업스트림에 보내지 않습니다. Gateway가 검증한 브라우저와 IP의 독립 HMAC 가명값만 각각 `X-Devhub-Serendipity-Client`, `X-Devhub-Serendipity-IP`로 사설 DevHub에 보냅니다. Gateway 복제본은 동일한 전용 서명 키를 유지해야 합니다. 키 교체 시 기존 쿠키와 가명값이 바뀌므로 사용량 정책과 함께 계획해야 합니다.
 
-서명 설정이 비어 있으면 Gateway는 생성 경로를 등록하지 않습니다. 활성 DevHub 호스트의 허용 목록에 없는 익명 요청은 기존 보안 정책에 따라 401로 거부됩니다. DevHub가 모델 비활성을 나타내는 `serendipity_disabled`를 503으로 반환하면 Gateway는 그 고정 코드만 JSON으로 응답합니다. 브라우저의 운영 기본값은 생성 호출 비활성입니다.
+운영의 일반 Gateway 포트는 생성 경로를 닫습니다. `SERENDIPITY_MTLS_ROLE=gateway`로 시작할 때만 전용 mTLS 리스너가 열립니다. DevHub가 모델 비활성을 나타내는 `serendipity_disabled`를 503으로 반환하면 Gateway는 그 고정 코드만 JSON으로 응답합니다. 브라우저의 운영 기본값은 생성 호출 비활성입니다.
 
-운영에서 `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS`를 설정하기 전에 전용 Cloudflare Tunnel의 직전 TCP 연결 주소가 안정적으로 식별되는지, Gateway 직접 접근이 프록시에만 제한되는지, DevHub 직접 접근이 Gateway에만 제한되는지 검증합니다. 전용 edge가 방문자의 `CF-Connecting-IP`를 덮어쓰고 보존해야 합니다. 헤더를 변경할 수 있는 Worker 경로와 Pseudo IPv4의 `Overwrite Headers`는 사용하지 않습니다. Gateway는 허용한 직전 연결의 단일 IP 헤더만 읽고 Worker 표식, 복수 값 또는 잘못된 IP를 거부합니다. Ingress, Vercel 릴레이 등 신뢰 체인이 검증되지 않은 경로는 빈 설정으로 두어 캐시만 제공합니다. 프록시 및 서버에서 쿠키·원본 IP·가명 헤더를 별도로 로깅하지 않습니다. [Cloudflare 방문자 IP 헤더](https://developers.cloudflare.com/fundamentals/reference/http-headers/) · [DevHub Tunnel 구성 기록](https://github.com/yw7148/server/blob/main/docs/devhub-home-tunnel-rollout.md)
+Cloudflare 전용 Tunnel은 공개 호스트의 생성 경로만 같은 Pod의 `127.0.0.1:18081`로 보내고 원래 Host를 유지합니다. 릴레이와 Gateway는 HTTP/1.1의 원본 요청 대상과 POST·OPTIONS를 각각 확인합니다. Relay는 Worker, 중복 헤더와 특수 주소를 거부합니다. Cloudflare에서 방문자 헤더가 단일 값으로 덮어써지고 Worker나 변환에 의해 바뀌지 않는지 배포 전에 확인합니다. [Cloudflare 방문자 IP 헤더](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
+
+| 프로세스 | 실행 및 마운트 | 전용 TLS 신원 |
+| --- | --- | --- |
+| 릴레이 | 동일 이미지의 기본 JAR 명령에 `SERENDIPITY_MTLS_ROLE=relay` 지정, `/run/serendipity/tls/egress` 마운트 | 첫 구간 클라이언트 `serendipity-relay.devhub.svc.cluster.local` |
+| Gateway | 기본 JAR 명령에 `SERENDIPITY_MTLS_ROLE=gateway` 지정, `ingress`·`egress`와 Gateway 전용 서명 키 제공 | 첫 구간 서버 `serendipity-gateway.devhub.svc.cluster.local`, 두 번째 구간 클라이언트 `serendipity-gateway-client.devhub.svc.cluster.local` |
+| DevHub web | DevHub 이미지의 `web` 역할에 전용 `ingress` 마운트 | 두 번째 구간 서버 `serendipity-web.devhub.svc.cluster.local` |
+
+릴레이 실행 예시는 `SERENDIPITY_MTLS_ROLE=relay java -jar /app/gateway.jar`입니다. 같은 컨테이너 이미지의 기존 진입점을 사용하며 일반 Gateway 설정이나 쿠키 서명 키를 전달할 필요가 없습니다.
+
+Gateway와 web의 전용 수신 포트는 8443입니다. 각 읽기 전용 마운트의 `ca.crt`에는 해당 구간의 유효한 자체 서명 루트 PEM 한 장을 둡니다. 루트 교체 기간에는 같은 구간의 구·신 루트 두 장을 함께 사용할 수 있습니다. `tls.crt`는 그중 하나가 직접 서명한 leaf PEM 한 장이며 `tls.key`는 일치하는 PKCS#8입니다. Gateway는 부팅 시 키 일치와 구간 간 루트 공개키 분리를 확인하며, 상대의 단일 DNS SAN, EKU, 유효기간과 직접 서명을 연결 시 검증합니다.
+
+Node가 TLS 연결 중 web 서버 인증서 뒤에 루트를 함께 보내면 Gateway는 서버 인증서를 직접 서명한 로컬 신뢰 루트와 그 인증서가 정확히 일치하는지 확인합니다. 이 예외는 web 서버에만 적용합니다. 다른 루트, 중간 인증서, 세 장 이상의 체인은 거절합니다.
+
+전용 Gateway 수신기는 연결마다 별도 TLS 컨텍스트를 사용합니다. 릴레이가 같은 세션 정보를 다시 보내도 TLS 1.2와 1.3 모두 인증서를 새로 검증합니다. 일반 Gateway 포트의 TLS 설정은 그대로 유지합니다.
+
+루트 교체는 양 끝에 구·신 루트를 함께 배치한 뒤 leaf를 차례로 교체합니다. 모든 연결이 신 leaf로 전환된 뒤 구 루트를 제거합니다. 각 변경은 새 파일로 프로세스를 재시작해 적용하며, 공용 서비스 승격 전에 격리 상태에서 구·신 혼합 연결과 구 루트 폐기 이후 차단을 확인합니다.
+
+로컬 격리 테스트는 JDK 17과 OpenSSL로 임시 인증서를 생성하고 모의 web의 실제 수신 헤더를 검사합니다. `./gradlew test --tests '*Serendipity*Tests'`로 실행합니다. 승인된 **격리 Pod**에서 다음과 같이 릴레이의 루프백 사전 요청을 확인할 수 있습니다.
+
+```sh
+curl --fail --max-time 6 -i -X OPTIONS \
+  -H 'Host: devhub-api.youngwon.me' \
+  -H 'Origin: https://devhub.youngwon.me' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type' \
+  http://127.0.0.1:18081/api/devhub/lab/serendipity/ideas
+```
+
+루프백 포트의 TCP 확인은 리스너만 확인합니다. 위 HTTP 200과 자격증명 CORS 응답은 릴레이에서 Gateway까지 확인합니다. web 인증과 무재시도는 모의 web으로 보내는 격리 POST 테스트에서 확인합니다.
+
 
 ## Ethos 재작성 서비스
 
@@ -76,7 +106,7 @@ Gateway에서는 `./gradlew test --tests '*EthosRewriteGatewayTests'`를 실행�
 
 DevHub를 로컬에서 확인할 때는 DevHub API 또는 테스트용 프록시를 먼저 띄운 뒤 `DEVHUB_BASE_URL=http://127.0.0.1:8082 ./gradlew bootRun`을 실행합니다. 예시의 포트를 실제 로컬 백엔드에 맞춥니다.
 
-Serendipity는 `SPRING_PROFILES_ACTIVE=local`로 Gateway를 `127.0.0.1:18780`에, DevHub를 `127.0.0.1:18781`에 연결합니다. 개발 프론트 origin과 Gateway URL에는 둘 다 `localhost`를 사용하여 쿠키의 사이트가 일치하게 합니다. `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS`는 로컬에서 비워 두고 임시 서명 키는 실행 환경으로 전달합니다.
+Serendipity는 `SPRING_PROFILES_ACTIVE=local`로 Gateway를 `127.0.0.1:18780`에, DevHub를 `127.0.0.1:18781`에 연결합니다. 개발 프론트 origin과 Gateway URL에는 둘 다 `localhost`를 사용하여 쿠키의 사이트가 일치하게 합니다. 로컬 전용 임시 서명 키는 실행 환경으로 전달합니다.
 
 <details>
 <summary>환경 변수와 기본값</summary>
@@ -96,7 +126,7 @@ Serendipity는 `SPRING_PROFILES_ACTIVE=local`로 Gateway를 `127.0.0.1:18780`에
 | `DEVHUB_FRONTEND_ORIGIN` | `https://devhub.youngwon.me` |
 | `DEVHUB_MCP_OWNER_SUBJECT` | 미설정 (MCP 경로 비활성) |
 | `DEVHUB_SERENDIPITY_CLIENT_KEY` | 미설정 (Serendipity 경로 비활성) |
-| `DEVHUB_SERENDIPITY_TRUSTED_PROXY_IPS` | 미설정 (운영에서 캐시 전용). 검증된 직전 프록시의 정확한 숫자 IP를 쉼표로 구분 |
+| `SERENDIPITY_MTLS_ROLE` | 미설정 (운영 생성 리스너 비활성). 이 이미지에서는 `relay` 또는 `gateway` |
 
 `DEVHUB_BASE_URL`과 `DEVHUB_FRONTEND_ORIGIN`에는 스킴, 호스트, 필요 시 포트로 구성된 HTTP(S) origin을 사용합니다. DevHub의 호스트와 audience는 각각 포트폴리오 설정과 달라야 합니다. 두 API는 issuer와 JWKS 설정을 공유합니다.
 
