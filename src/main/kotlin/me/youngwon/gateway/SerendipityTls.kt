@@ -1,5 +1,6 @@
 package me.youngwon.gateway
 
+import io.netty.buffer.ByteBufAllocator
 import io.netty.handler.ssl.ClientAuth
 import io.netty.handler.ssl.SslContext
 import io.netty.handler.ssl.SslContextBuilder
@@ -25,6 +26,7 @@ import java.security.interfaces.EdECPublicKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
+import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedTrustManager
@@ -69,9 +71,19 @@ internal class SerendipityTls(directory: Path) {
 
     fun server(ownName: String, peerName: String): SslContext {
         checkLeaf(leaf, ownName, SERVER_AUTH)
-        return SslContextBuilder.forServer(privateKey, leaf)
-            .sslProvider(SslProvider.JDK).protocols("TLSv1.3", "TLSv1.2")
-            .trustManager(trust(peerName, CLIENT_AUTH)).clientAuth(ClientAuth.REQUIRE).build()
+        val keys = KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry("leaf", privateKey, charArrayOf(), arrayOf(leaf))
+        }
+        val managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(keys, charArrayOf())
+        }
+        val verifier = trust(peerName, CLIENT_AUTH)
+        return PerConnectionServerContext {
+            SslContextBuilder.forServer(managers)
+                .sslProvider(SslProvider.JDK).protocols("TLSv1.3", "TLSv1.2")
+                .trustManager(verifier).clientAuth(ClientAuth.REQUIRE).build()
+        }
     }
 
     fun client(ownName: String, peerName: String): SslContext {
@@ -110,6 +122,20 @@ internal class SerendipityTls(directory: Path) {
             decoded.fill(0)
         }
     }
+}
+
+// A new TCP connection can resume a previous JSSE session without invoking NamedPeerTrust.
+// Share the loaded identity and verifier, but never the session cache or ticket keys.
+private class PerConnectionServerContext(private val create: () -> SslContext) : SslContext(false) {
+    private val settings = create()
+
+    override fun isClient() = false
+    override fun cipherSuites() = settings.cipherSuites()
+    override fun applicationProtocolNegotiator() = settings.applicationProtocolNegotiator()
+    override fun sessionContext() = settings.sessionContext()
+    override fun newEngine(alloc: ByteBufAllocator) = create().newEngine(alloc)
+    override fun newEngine(alloc: ByteBufAllocator, peerHost: String, peerPort: Int) =
+        create().newEngine(alloc, peerHost, peerPort)
 }
 
 private fun pemBlocks(path: Path, label: String, limit: Int): List<ByteArray> {

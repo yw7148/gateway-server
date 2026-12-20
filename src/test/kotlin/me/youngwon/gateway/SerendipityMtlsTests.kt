@@ -119,28 +119,9 @@ class SerendipityMtlsTests {
             gateway(web).use { gateway ->
                 val target = URI.create("https://$GATEWAY_DNS:${gateway.port}")
                 val context = SerendipityTls(relayRoot.resolve("egress")).client(RELAY_DNS, GATEWAY_DNS)
-                val ssl = javax.net.ssl.SSLContext.getInstance("TLS").apply {
-                    val dir = relayRoot.resolve("egress")
-                    val certFactory = java.security.cert.CertificateFactory.getInstance("X.509")
-                    fun cert(name: String) = Files.newInputStream(dir.resolve(name)).use(certFactory::generateCertificate)
-                    val keyPem = Files.readString(dir.resolve("tls.key")).removePrefix("-----BEGIN PRIVATE KEY-----")
-                        .substringBefore("-----END PRIVATE KEY-----")
-                    val key = java.security.KeyFactory.getInstance("RSA").generatePrivate(
-                        java.security.spec.PKCS8EncodedKeySpec(java.util.Base64.getMimeDecoder().decode(keyPem)))
-                    val keys = java.security.KeyStore.getInstance("PKCS12").apply {
-                        load(null)
-                        setKeyEntry("leaf", key, charArrayOf(), arrayOf(cert("tls.crt")))
-                    }
-                    val anchors = java.security.KeyStore.getInstance("PKCS12").apply {
-                        load(null)
-                        setCertificateEntry("ca", cert("ca.crt"))
-                    }
-                    val managers = javax.net.ssl.KeyManagerFactory.getInstance("SunX509").apply { init(keys, charArrayOf()) }
-                    val trust = javax.net.ssl.TrustManagerFactory.getInstance("PKIX").apply { init(anchors) }
-                    init(managers.keyManagers, trust.trustManagers, null)
-                }
-                    for ((method, path, additional, code) in denials()) {
-                    val socket = ssl.socketFactory.createSocket("127.0.0.1", gateway.port)
+                val client = relaySockets()
+                for ((method, path, additional, code) in denials()) {
+                    val socket = client.createSocket("127.0.0.1", gateway.port)
                     assertThat(raw(socket, method, path, additional)).isEqualTo(code)
                 }
                 LoopbackResolver(target).use { resolver ->
@@ -148,6 +129,90 @@ class SerendipityMtlsTests {
                     assertThat(requestStatus(client, target, HttpMethod.GET)).isEqualTo(405)
                 }
                 assertThat(web.calls.get()).isZero()
+            }
+        }
+    }
+
+    private fun relaySockets(checks: AtomicInteger = AtomicInteger(), presentIdentity: () -> Boolean = { true }):
+        javax.net.ssl.SSLSocketFactory {
+        val ssl = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+            val dir = relayRoot.resolve("egress")
+            val certFactory = java.security.cert.CertificateFactory.getInstance("X.509")
+            fun cert(name: String) = Files.newInputStream(dir.resolve(name)).use(certFactory::generateCertificate)
+            val keyPem = Files.readString(dir.resolve("tls.key")).removePrefix("-----BEGIN PRIVATE KEY-----")
+                .substringBefore("-----END PRIVATE KEY-----")
+            val key = java.security.KeyFactory.getInstance("RSA").generatePrivate(
+                java.security.spec.PKCS8EncodedKeySpec(java.util.Base64.getMimeDecoder().decode(keyPem)))
+            val keys = java.security.KeyStore.getInstance("PKCS12").apply {
+                load(null)
+                setKeyEntry("leaf", key, charArrayOf(), arrayOf(cert("tls.crt")))
+            }
+            val anchors = java.security.KeyStore.getInstance("PKCS12").apply {
+                load(null)
+                setCertificateEntry("ca", cert("ca.crt"))
+            }
+            val managers = javax.net.ssl.KeyManagerFactory.getInstance("SunX509").apply { init(keys, charArrayOf()) }
+            val trust = javax.net.ssl.TrustManagerFactory.getInstance("PKIX").apply { init(anchors) }
+            val verifier = trust.trustManagers.single() as javax.net.ssl.X509TrustManager
+            val counting = object : javax.net.ssl.X509TrustManager by verifier {
+                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {
+                    verifier.checkServerTrusted(chain, authType)
+                    checks.incrementAndGet()
+                }
+            }
+            val relay = managers.keyManagers.single() as javax.net.ssl.X509KeyManager
+            val identity = object : javax.net.ssl.X509KeyManager by relay {
+                override fun chooseClientAlias(types: Array<out String>, issuers: Array<out java.security.Principal>?,
+                                               socket: Socket?): String? =
+                    if (presentIdentity()) relay.chooseClientAlias(types, issuers, socket) else null
+            }
+            init(arrayOf(identity), arrayOf(counting), null)
+        }
+        return ssl.socketFactory
+    }
+
+    @Test
+    fun `first hop checks both TLS versions on every new connection and closes prior channels`() {
+        for (version in listOf("TLSv1.3", "TLSv1.2")) {
+            val checks = AtomicInteger()
+            var presentIdentity = true
+            val client = relaySockets(checks) { presentIdentity }
+            val calls = AtomicInteger()
+            val listener = bindSerendipity("127.0.0.1", 0,
+                SerendipityTls(gatewayRoot.resolve("ingress")).server(GATEWAY_DNS, RELAY_DNS)) { exchange ->
+                calls.incrementAndGet()
+                exchange.response.setComplete()
+            }
+            fun open(port: Int) = (client.createSocket("127.0.0.1", port) as javax.net.ssl.SSLSocket).apply {
+                enabledProtocols = arrayOf(version)
+                soTimeout = 3_000
+            }
+            val held = open(listener.port)
+            try {
+                listener.use { server ->
+                    // The same client cache and server endpoint are reused, including session tickets.
+                    repeat(2) {
+                        assertThat(raw(open(server.port), "OPTIONS", SERENDIPITY_PATH, "")).isEqualTo(200)
+                    }
+                    val request = "OPTIONS $SERENDIPITY_PATH HTTP/1.1\r\nHost: $SERENDIPITY_PUBLIC_HOST\r\n\r\n"
+                    held.outputStream.write(request.toByteArray())
+                    held.outputStream.flush()
+                    val reader = held.inputStream.bufferedReader()
+                    assertThat(reader.readLine()).startsWith("HTTP/1.1 200")
+                    while (requireNotNull(reader.readLine()).isNotEmpty()) { }
+                    assertThat(held.session.protocol).isEqualTo(version)
+                    assertThat(calls.get()).isEqualTo(3)
+                    assertThat(checks.get()).describedAs(version).isEqualTo(3)
+                    // Keep the client session cache but stop presenting the relay certificate.
+                    presentIdentity = false
+                    assertThatThrownBy { raw(open(server.port), "OPTIONS", SERENDIPITY_PATH, "") }
+                        .isInstanceOf(java.io.IOException::class.java)
+                        .isNotInstanceOf(java.net.SocketTimeoutException::class.java)
+                    assertThat(calls.get()).isEqualTo(3)
+                }
+                assertThat(held.inputStream.read()).isEqualTo(-1)
+            } finally {
+                held.close()
             }
         }
     }
