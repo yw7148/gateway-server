@@ -30,9 +30,13 @@ MCP가 활성화되면 `GET`·`HEAD /.well-known/oauth-protected-resource/mcp`�
 
 Auth Server는 `https://devhub-api.youngwon.me/mcp`를 OAuth resource와 토큰의 단일 audience로 발급해야 합니다. Gateway는 공용 issuer의 서명과 유효기간, 해당 audience, 설정된 subject, `roles`의 `ADMIN`, `scope`의 `devhub:drafts:read`를 확인합니다. 토큰이 없거나 유효하지 않으면 `401`과 보호 리소스 메타데이터를 가리키는 `WWW-Authenticate`를 반환합니다. Orca는 초기 도전의 `devhub:drafts:read devhub:drafts:write devhub:drafts:publish`를 새 OAuth 연결에서 요청합니다. 개인 관리자에게 조회 scope가 없으면 `403`과 `insufficient_scope` 도전을 반환합니다. [MCP 인증 명세](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
-Gateway는 모든 DevHub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Subject`, `X-Devhub-Mcp-Scopes`, `Authorization`, `X-User-Id`를 제거합니다. 승인된 `/mcp` 요청에만 검증한 subject와 토큰에 실제로 부여된 DevHub MCP scope를 추가합니다. `X-Devhub-Mcp-Scopes`에는 scope를 공백으로 구분해 한 값으로 전달합니다. DevHub API는 설정된 subject를 확인하고 JSON-RPC 도구별로 필요한 scope를 검사합니다. 기존 읽기 전용 연결은 목록 조회에 계속 사용할 수 있으며, 쓰기와 공개 권한은 사용자가 새 연결에서 승인해야 합니다.
+Gateway는 모든 DevHub 요청에서 클라이언트가 보낸 `X-Devhub-Mcp-Subject`, `X-Devhub-Mcp-Scopes`, `Authorization`, `X-User-Id`를 제거합니다. 승인된 MCP 요청에만 검증한 subject와 토큰에 실제로 부여된 해당 리소스의 scope를 추가합니다. `X-Devhub-Mcp-Scopes`에는 scope를 공백으로 구분해 한 값으로 전달합니다. DevHub API는 설정된 subject를 확인하고 JSON-RPC 도구별로 필요한 scope를 검사합니다. 기존 읽기 전용 연결은 목록 조회에 계속 사용할 수 있으며, 쓰기와 공개 권한은 사용자가 새 연결에서 승인해야 합니다.
 
-DevHub API로의 사설 Gateway 연결 제한을 유지한 상태에서 두 MCP 경로를 활성화합니다. `/mcp`에 `Origin`이 있다면 `https://devhub-api.youngwon.me` 한 값만 허용합니다. Auth Server → Gateway → DevHub API 순으로 업데이트하고, 세 scope를 요청하는 Orca 신규 연결은 세 서비스 업데이트 후 확인합니다.
+Tempo - Scrum PM은 `https://devhub-api.youngwon.me/mcp/scrum`을 전용 OAuth 리소스이자 MCP 주소로 사용합니다. Gateway는 JSON-RPC `POST /mcp/scrum`과 공개 `GET`·`HEAD /.well-known/oauth-protected-resource/mcp/scrum`을 사설 DevHub API의 같은 경로로 전달합니다. 메타데이터의 issuer는 `https://auth.youngwon.me`이며 초안 연결과 같은 `/oauth2/register/devhub-mcp` 등록 엔드포인트를 사용합니다.
+
+스크럼 토큰에는 스크럼 리소스가 단일 audience로 들어 있어야 합니다. 소유자 ADMIN에게 `devhub:scrums:read`가 필요하고, 스크럼 진행에는 `devhub:scrums:write`도 필요합니다. 스크럼의 `401` 챌린지는 전용 메타데이터 URL과 `devhub:scrums:read devhub:scrums:write`를 광고합니다. 두 MCP 경로의 audience와 scope는 서로 교차 사용할 수 없습니다.
+
+DevHub API로의 사설 Gateway 연결 제한을 유지한 상태에서 MCP 요청과 메타데이터 경로를 활성화합니다. MCP 요청에 `Origin`이 있다면 `https://devhub-api.youngwon.me` 한 값만 허용합니다. Auth Server → Gateway → DevHub API 순으로 업데이트하고 신규 OAuth 연결은 세 서비스 업데이트 후 확인합니다.
 
 </details>
 

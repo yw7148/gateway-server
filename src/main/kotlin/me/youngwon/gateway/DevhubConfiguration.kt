@@ -59,8 +59,8 @@ class DevhubConfiguration(
         }
         if (mcpEnabled) {
             require(host.equals(MCP_HOST, ignoreCase = true)) { "Devhub MCP requires DEVHUB_HOST=$MCP_HOST." }
-            require(audience != MCP_RESOURCE && portfolioAudience != MCP_RESOURCE) {
-                "REST audiences must differ from the Devhub MCP resource."
+            require(McpResource.entries.none { it.audience == audience || it.audience == portfolioAudience }) {
+                "REST audiences must differ from the Devhub MCP resources."
             }
             require(MCP_OWNER_SUBJECT.matches(mcpOwnerSubject)) {
                 "DEVHUB_MCP_OWNER_SUBJECT must contain a Google principal subject."
@@ -85,7 +85,7 @@ class DevhubConfiguration(
         return routes.route("devhub-api") { route ->
             route.predicate { exchange ->
                 matchesHost(exchange) && (isHealth(exchange) || isPublic(exchange) || isProtected(exchange) ||
-                    isMcpRequest(exchange) || isMcpMetadata(exchange))
+                    mcpRequest(exchange) != null || isMcpMetadata(exchange))
             }
                 .filters { filters ->
                     filters.removeRequestHeader(HttpHeaders.AUTHORIZATION)
@@ -97,14 +97,16 @@ class DevhubConfiguration(
                         .removeRequestHeader(SERENDIPITY_IP_HEADER)
                         .dedupeResponseHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "RETAIN_FIRST")
                         .filter { exchange, chain ->
-                            if (!isMcpRequest(exchange)) return@filter chain.filter(exchange)
+                            val resource = mcpRequest(exchange) ?: return@filter chain.filter(exchange)
 
                             exchange.getPrincipal<JwtAuthenticationToken>()
                                 .switchIfEmpty(Mono.error(ResponseStatusException(HttpStatus.FORBIDDEN)))
                                 .flatMap { authentication ->
+                                    val scopes = resource.grantedScopes(authentication.token)
+                                        ?: return@flatMap Mono.error(ResponseStatusException(HttpStatus.FORBIDDEN))
                                     val request = exchange.request.mutate()
                                         .header(MCP_SUBJECT_HEADER, authentication.token.subject)
-                                        .header(MCP_SCOPES_HEADER, mcpScopes(authentication.token).joinToString(" "))
+                                        .header(MCP_SCOPES_HEADER, scopes.joinToString(" "))
                                         .build()
                                     chain.filter(exchange.mutate().request(request).build())
                                 }
@@ -120,13 +122,28 @@ class DevhubConfiguration(
         http: ServerHttpSecurity,
         @Value("\${gateway.auth.issuer-uri}") issuer: String,
         @Value("\${gateway.auth.jwk-set-uri}") jwkSetUri: String,
+    ): SecurityWebFilterChain = mcpSecurity(http, issuer, jwkSetUri, McpResource.DRAFTS)
+
+    @Bean
+    @Order(2)
+    fun devhubScrumMcpSecurity(
+        http: ServerHttpSecurity,
+        @Value("\${gateway.auth.issuer-uri}") issuer: String,
+        @Value("\${gateway.auth.jwk-set-uri}") jwkSetUri: String,
+    ): SecurityWebFilterChain = mcpSecurity(http, issuer, jwkSetUri, McpResource.SCRUM)
+
+    private fun mcpSecurity(
+        http: ServerHttpSecurity,
+        issuer: String,
+        jwkSetUri: String,
+        resource: McpResource,
     ): SecurityWebFilterChain {
-        http.securityMatcher(matcher { matchesHost(it) && isMcpRequest(it) })
+        http.securityMatcher(matcher { matchesHost(it) && mcpRequest(it) == resource })
         if (!mcpEnabled) return http.build()
 
         val challenge = ServerAuthenticationEntryPoint { exchange, exception ->
             val error = if (exception is OAuth2AuthenticationException) "invalid_token" else null
-            exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge(error, MCP_SCOPES.joinToString(" ")))
+            exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, resource.challenge(error, resource.scopes.joinToString(" ")))
             exchange.response.statusCode = HttpStatus.UNAUTHORIZED
             exchange.response.setComplete()
         }
@@ -143,7 +160,7 @@ class DevhubConfiguration(
                         exchange.response.setComplete()
                     }
                     exchange.request.queryParams.containsKey("access_token") -> {
-                        exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge("invalid_request"))
+                        exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, resource.challenge("invalid_request"))
                         exchange.response.statusCode = HttpStatus.BAD_REQUEST
                         exchange.response.setComplete()
                     }
@@ -155,7 +172,7 @@ class DevhubConfiguration(
                     authentication.ofType(JwtAuthenticationToken::class.java)
                         .filter { it.isAuthenticated }
                         .map<AuthorizationResult> {
-                            AuthorizationDecision(isMcpOwner(it.token) && MCP_READ_SCOPE in mcpScopes(it.token))
+                            AuthorizationDecision(isMcpOwner(it.token) && resource.grantedScopes(it.token) != null)
                         }
                         .defaultIfEmpty(AuthorizationDecision(false))
                 }
@@ -166,7 +183,7 @@ class DevhubConfiguration(
                     exchange.getPrincipal<JwtAuthenticationToken>().filter { isMcpOwner(it.token) }.hasElement()
                         .flatMap { scopeDenied ->
                             if (scopeDenied) {
-                                exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, mcpChallenge("insufficient_scope"))
+                                exchange.response.headers.set(HttpHeaders.WWW_AUTHENTICATE, resource.challenge("insufficient_scope"))
                             }
                             exchange.response.statusCode = HttpStatus.FORBIDDEN
                             exchange.response.setComplete()
@@ -176,7 +193,7 @@ class DevhubConfiguration(
             .oauth2ResourceServer { server ->
                 server.authenticationEntryPoint(challenge)
                 server.jwt {
-                    it.jwtDecoder(createJwtDecoder(issuer, jwkSetUri, MCP_RESOURCE, requireSingleAudience = true))
+                    it.jwtDecoder(createJwtDecoder(issuer, jwkSetUri, resource.audience, requireSingleAudience = true))
                     it.jwtAuthenticationConverter { jwt -> Mono.just(JwtAuthenticationToken(jwt, emptyList())) }
                 }
             }
@@ -227,25 +244,41 @@ class DevhubConfiguration(
     private fun matchesHost(exchange: ServerWebExchange): Boolean =
         exchange.request.headers.host?.hostString.equals(host, ignoreCase = true)
 
-    private fun isMcpRequest(exchange: ServerWebExchange): Boolean =
-        mcpEnabled && exchange.request.uri.rawPath == MCP_PATH &&
-            exchange.request.method in listOf(HttpMethod.GET, HttpMethod.POST)
+    private fun mcpRequest(exchange: ServerWebExchange): McpResource? {
+        if (!mcpEnabled || exchange.request.method !in listOf(HttpMethod.GET, HttpMethod.POST)) return null
+        return McpResource.entries.firstOrNull { it.path == exchange.request.uri.rawPath }
+    }
 
     private fun isMcpMetadata(exchange: ServerWebExchange): Boolean =
-        mcpEnabled && exchange.request.uri.rawPath == MCP_METADATA_PATH &&
-            exchange.request.method in listOf(HttpMethod.GET, HttpMethod.HEAD)
+        mcpEnabled && exchange.request.method in listOf(HttpMethod.GET, HttpMethod.HEAD) &&
+            McpResource.entries.any { it.metadataPath == exchange.request.uri.rawPath }
 
     private fun isMcpOwner(jwt: Jwt): Boolean =
         jwt.subject == mcpOwnerSubject && (jwt.claims["roles"] as? Collection<*>)?.contains("ADMIN") == true
 
-    private fun mcpScopes(jwt: Jwt): List<String> {
-        val granted = (jwt.claims["scope"] as? String)?.split(' ').orEmpty()
-        return MCP_SCOPES.filter { it in granted }
-    }
+    private enum class McpResource(val path: String, val scopes: List<String>) {
+        DRAFTS("/mcp", listOf("devhub:drafts:read", "devhub:drafts:write", "devhub:drafts:publish")),
+        SCRUM("/mcp/scrum", listOf("devhub:scrums:read", "devhub:scrums:write"));
 
-    private fun mcpChallenge(error: String?, scopes: String = MCP_READ_SCOPE): String {
-        val discovery = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$scopes\""
-        return if (error == null) "Bearer $discovery" else "Bearer error=\"$error\", $discovery"
+        val audience = "$MCP_ORIGIN$path"
+        val metadataPath = "/.well-known/oauth-protected-resource$path"
+        private val readScope = scopes.first()
+
+        fun grantedScopes(jwt: Jwt): List<String>? {
+            val granted = (jwt.claims["scope"] as? String)?.split(' ') ?: return null
+            if (readScope !in granted) return null
+            // Older draft tokens can carry unrelated scopes. Scrum scopes are reserved for their own resource.
+            val disallowed = when (this) {
+                DRAFTS -> granted.any { it.startsWith("devhub:scrums:") }
+                SCRUM -> granted.any { it !in scopes }
+            }
+            return scopes.filter { it in granted }.takeUnless { disallowed }
+        }
+
+        fun challenge(error: String?, scopes: String = readScope): String {
+            val discovery = "resource_metadata=\"$MCP_ORIGIN$metadataPath\", scope=\"$scopes\""
+            return if (error == null) "Bearer $discovery" else "Bearer error=\"$error\", $discovery"
+        }
     }
 
     private fun isHealth(exchange: ServerWebExchange): Boolean =
@@ -295,13 +328,8 @@ class DevhubConfiguration(
     private companion object {
         const val MCP_HOST = "devhub-api.youngwon.me"
         const val MCP_ORIGIN = "https://$MCP_HOST"
-        const val MCP_PATH = "/mcp"
-        const val MCP_RESOURCE = "$MCP_ORIGIN$MCP_PATH"
-        const val MCP_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
         const val MCP_SUBJECT_HEADER = "X-Devhub-Mcp-Subject"
         const val MCP_SCOPES_HEADER = "X-Devhub-Mcp-Scopes"
-        const val MCP_READ_SCOPE = "devhub:drafts:read"
-        val MCP_SCOPES = listOf(MCP_READ_SCOPE, "devhub:drafts:write", "devhub:drafts:publish")
         val MCP_OWNER_SUBJECT = Regex("google:[A-Za-z0-9_-]+")
         const val SUMMARY = "/api/summary"
         const val TASKS = "/api/tasks"
