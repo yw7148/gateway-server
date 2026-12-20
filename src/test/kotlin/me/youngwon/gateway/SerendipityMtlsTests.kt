@@ -11,7 +11,9 @@ import java.net.Socket
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.GeneralSecurityException
 import java.time.Duration
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -165,7 +167,12 @@ class SerendipityMtlsTests {
                         .keyManager(expired.resolve("tls.crt").toFile(), expired.resolve("tls.key").toFile()).build()
                     val foreign = SslContextBuilder.forClient().trustManager(relayCa.cert.toFile())
                         .keyManager(untrusted.resolve("tls.crt").toFile(), untrusted.resolve("tls.key").toFile()).build()
-                    for (tls in listOf(missing, wrong, stale, foreign)) {
+                    val local = relayRoot.resolve("egress")
+                    val extraChain = Files.writeString(sandbox.resolve("relay-with-extra-chain.crt"),
+                        Files.readString(local.resolve("tls.crt")) + Files.readString(relayCa.cert))
+                    val surplus = SslContextBuilder.forClient().trustManager(relayCa.cert.toFile())
+                        .keyManager(extraChain.toFile(), local.resolve("tls.key").toFile()).build()
+                    for (tls in listOf(missing, wrong, stale, foreign, surplus)) {
                         assertThatThrownBy { requestStatus(serendipityClient(tls, resolver = resolver), target) }
                             .isInstanceOf(org.springframework.web.reactive.function.client.WebClientRequestException::class.java)
                     }
@@ -232,6 +239,136 @@ class SerendipityMtlsTests {
                 }
             }
         }
+    }
+
+    @Test
+    fun `both HTTP hops roll from old through mixed generations to new only`() {
+        val old = Generation(relayRoot, gatewayRoot, webLeaf)
+        generationRequest(old, 428)
+
+        val nextRelay = Authority(sandbox.resolve("next-relay-ca"))
+        val nextWeb = Authority(sandbox.resolve("next-web-ca"))
+        val fresh = Generation(sandbox.resolve("next-relay"), sandbox.resolve("next-gateway"), sandbox.resolve("next-web"))
+        nextRelay.leaf(fresh.relay.resolve("egress"), RELAY_DNS, "clientAuth")
+        nextRelay.leaf(fresh.gateway.resolve("ingress"), GATEWAY_DNS, "serverAuth")
+        nextWeb.leaf(fresh.gateway.resolve("egress"), GATEWAY_CLIENT_DNS, "clientAuth")
+        nextWeb.leaf(fresh.web, WEB_DNS, "serverAuth")
+
+        val firstHop = listOf(relayCa.cert, nextRelay.cert)
+        val secondHop = listOf(webCa.cert, nextWeb.cert)
+        val oldOverlap = overlap(old, firstHop, secondHop, "old-with-overlap")
+        val newOverlap = overlap(fresh, firstHop.reversed(), secondHop.reversed(), "new-with-overlap")
+        generationRequest(Generation(oldOverlap.relay, newOverlap.gateway, oldOverlap.web), 428)
+        generationRequest(Generation(newOverlap.relay, oldOverlap.gateway, newOverlap.web), 428)
+        generationRequest(fresh, 428)
+
+        generationRequest(fresh.copy(relay = oldOverlap.relay), 503)
+        generationRequest(oldOverlap.copy(relay = fresh.relay), 503)
+        generationRequest(fresh.copy(web = oldOverlap.web), 503)
+
+        val oldWebClient = sandbox.resolve("old-egress-new-ingress")
+        mount(oldWebClient.resolve("ingress"), fresh.gateway.resolve("ingress"), listOf(nextRelay.cert))
+        mount(oldWebClient.resolve("egress"), old.gateway.resolve("egress"), secondHop)
+        generationRequest(fresh.copy(gateway = oldWebClient), 503)
+    }
+
+    @Test
+    fun `a certificate issued for the other hop is rejected even with the correct web DNS name`() {
+        val crossed = relayCa.leaf(sandbox.resolve("crossed-web"), WEB_DNS, "serverAuth")
+        val webCanAuthenticateGateway = mount(sandbox.resolve("crossed-web-mount"), crossed, listOf(relayCa.cert, webCa.cert))
+        generationRequest(Generation(relayRoot, gatewayRoot, webCanAuthenticateGateway), 503)
+    }
+
+    @Test
+    fun `overlap with the other trust set is rejected even when CA certificates are reissued`() {
+        val overlap = Authority(sandbox.resolve("shared-authority"))
+        val reissued = overlap.reissue(sandbox.resolve("shared-reissued.crt"))
+        val ingress = mount(sandbox.resolve("overlap-ingress"), gatewayRoot.resolve("ingress"),
+            listOf(relayCa.cert, overlap.cert))
+        val egress = mount(sandbox.resolve("overlap-egress"), gatewayRoot.resolve("egress"),
+            listOf(reissued, webCa.cert))
+        assertThatThrownBy { SerendipityTls(ingress).requireIndependent(SerendipityTls(egress)) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun `startup rejects malformed mounts duplicate or excess roots and a mismatched key`() {
+        val leaf = relayRoot.resolve("egress")
+        val reissued = relayCa.reissue(sandbox.resolve("relay-reissued.crt"))
+        val third = Authority(sandbox.resolve("third-trust-root"))
+        for ((index, roots) in listOf(emptyList(), listOf(relayCa.cert, relayCa.cert),
+            listOf(relayCa.cert, reissued), listOf(relayCa.cert, webCa.cert, third.cert)).withIndex()) {
+            val invalid = mount(sandbox.resolve("invalid-trust-$index"), leaf, roots)
+            assertThatThrownBy { SerendipityTls(invalid) }.isInstanceOf(IllegalArgumentException::class.java)
+        }
+
+        val nonSelfSigned = Authority(sandbox.resolve("issued-ca"), issuer = relayCa)
+        for ((index, invalidRoot) in listOf(nonSelfSigned.cert, leaf.resolve("tls.crt")).withIndex()) {
+            val invalid = mount(sandbox.resolve("invalid-ca-$index"), leaf, listOf(relayCa.cert, invalidRoot))
+            assertThatThrownBy { SerendipityTls(invalid) }.isInstanceOf(GeneralSecurityException::class.java)
+        }
+        val notDirect = nonSelfSigned.leaf(sandbox.resolve("intermediate-issued"), RELAY_DNS, "clientAuth")
+        val invalidChain = mount(sandbox.resolve("intermediate-mount"), notDirect, listOf(relayCa.cert))
+        assertThatThrownBy { SerendipityTls(invalidChain) }.isInstanceOf(GeneralSecurityException::class.java)
+
+        val badKey = mount(sandbox.resolve("bad-key"), leaf, listOf(relayCa.cert), webLeaf.resolve("tls.key"))
+        assertThatThrownBy { SerendipityTls(badKey) }.isInstanceOf(GeneralSecurityException::class.java)
+
+        val pem = Files.readString(relayCa.cert)
+        val leafPem = Files.readString(leaf.resolve("tls.crt"))
+        val keyPem = Files.readString(leaf.resolve("tls.key"))
+        val keyDer = Base64.getMimeDecoder().decode(keyPem.substringAfter("-----BEGIN PRIVATE KEY-----")
+            .substringBefore("-----END PRIVATE KEY-----"))
+        val extraDer = Base64.getEncoder().encodeToString(keyDer + 0.toByte())
+        for ((index, change) in listOf(
+            "ca.crt" to "extra text\n$pem",
+            "ca.crt" to "$pem\nextra text\n${Files.readString(webCa.cert)}",
+            "ca.crt" to (pem.trimEnd() + Files.readString(webCa.cert)),
+            "tls.crt" to "$leafPem\n$pem",
+            "tls.crt" to leafPem.replace("END CERTIFICATE", "END X509 CERTIFICATE"),
+            "tls.key" to "$keyPem\nextra text",
+            "tls.key" to "$keyPem\n$keyPem",
+            "tls.key" to "-----BEGIN PRIVATE KEY-----\n$extraDer\n-----END PRIVATE KEY-----\n",
+        ).withIndex()) {
+            val invalid = mount(sandbox.resolve("invalid-pem-$index"), leaf, listOf(relayCa.cert))
+            Files.writeString(invalid.resolve(change.first), change.second)
+            assertThatThrownBy { SerendipityTls(invalid) }.isInstanceOf(IllegalArgumentException::class.java)
+        }
+    }
+
+    private data class Generation(val relay: Path, val gateway: Path, val web: Path)
+
+    private fun generationRequest(generation: Generation, status: Int) {
+        WebFixture(leaf = generation.web).use { web ->
+            gateway(web, generation.gateway).use { gateway ->
+                relay(gateway, generation.relay).use { relay ->
+                    post(browser(relay), visitor = true).exchange().expectStatus().isEqualTo(status)
+                    assertThat(web.eligible.get()).isZero()
+                    if (status == 428) {
+                        assertThat(web.calls.get()).isEqualTo(1)
+                        assertWire(web.last.get(), browser = false, ip = true)
+                    } else assertThat(web.calls.get()).isZero()
+                }
+            }
+        }
+    }
+
+    private fun overlap(generation: Generation, firstHop: List<Path>, secondHop: List<Path>, label: String): Generation {
+        val root = sandbox.resolve(label)
+        val relay = root.resolve("relay")
+        val gateway = root.resolve("gateway")
+        mount(relay.resolve("egress"), generation.relay.resolve("egress"), firstHop)
+        mount(gateway.resolve("ingress"), generation.gateway.resolve("ingress"), firstHop)
+        mount(gateway.resolve("egress"), generation.gateway.resolve("egress"), secondHop)
+        return Generation(relay, gateway, mount(root.resolve("web"), generation.web, secondHop))
+    }
+
+    private fun mount(directory: Path, leaf: Path, roots: List<Path>, key: Path = leaf.resolve("tls.key")): Path {
+        Files.createDirectories(directory)
+        Files.copy(leaf.resolve("tls.crt"), directory.resolve("tls.crt"))
+        Files.copy(key, directory.resolve("tls.key"))
+        Files.writeString(directory.resolve("ca.crt"), roots.joinToString("\n") { Files.readString(it) })
+        return directory
     }
 
     @Test
@@ -316,8 +453,8 @@ class SerendipityMtlsTests {
         return startSerendipityRelay(root, 0, target, LoopbackResolver(target))
     }
 
-    private fun gateway(web: WebFixture): SerendipityListener =
-        startSerendipityGateway("31".repeat(32), gatewayRoot, "127.0.0.1", 0, web.target, LoopbackResolver(web.target))
+    private fun gateway(web: WebFixture, root: Path = gatewayRoot): SerendipityListener =
+        startSerendipityGateway("31".repeat(32), root, "127.0.0.1", 0, web.target, LoopbackResolver(web.target))
 
     private fun assertWire(wire: Wire, browser: Boolean, ip: Boolean) {
         assertThat(wire.method).isEqualTo("POST")
@@ -390,17 +527,32 @@ class SerendipityMtlsTests {
         }
     }
 
-    private inner class Authority(private val root: Path) {
+    private inner class Authority(private val root: Path, issuer: Authority? = null) {
         val cert: Path = root.resolve("ca.crt")
         private val key = root.resolve("ca.key")
+        private val config = root.resolve("ca.cnf")
         init {
             Files.createDirectories(root)
-            val config = root.resolve("ca.cnf")
             Files.writeString(config, "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n" +
                 "basicConstraints=critical,CA:true\nkeyUsage=critical,keyCertSign,cRLSign\n")
-            openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-subj", "/CN=Test ${root.fileName}", "-config", config.toString(), "-days", "3",
-                "-keyout", key.toString(), "-out", cert.toString())
+            val subject = "/CN=Test ${root.fileName}"
+            if (issuer == null) {
+                openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", subject,
+                    "-config", config.toString(), "-days", "3", "-keyout", key.toString(), "-out", cert.toString())
+            } else {
+                val csr = root.resolve("ca.csr").toString()
+                openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject,
+                    "-keyout", key.toString(), "-out", csr)
+                openssl("x509", "-req", "-in", csr, "-CA", issuer.cert.toString(), "-CAkey", issuer.key.toString(),
+                    "-set_serial", serial.incrementAndGet().toString(), "-extfile", config.toString(),
+                    "-extensions", "ca", "-days", "2", "-out", cert.toString())
+            }
+        }
+
+        fun reissue(path: Path): Path {
+            openssl("req", "-new", "-x509", "-key", key.toString(), "-subj", "/CN=Reissued fixture",
+                "-config", config.toString(), "-days", "3", "-out", path.toString())
+            return path
         }
         fun leaf(dir: Path, name: String, usage: String, expired: Boolean = false): Path {
             Files.createDirectories(dir)
