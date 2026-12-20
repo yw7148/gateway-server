@@ -12,6 +12,7 @@ import com.nimbusds.jwt.SignedJWT
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.net.URI
 import java.time.Instant
 import java.util.Date
 import java.util.concurrent.atomic.AtomicReference
@@ -29,10 +30,11 @@ import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.json.JsonCompareMode
 import org.springframework.test.web.reactive.server.WebTestClient
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class DevhubGatewayTests(@LocalServerPort port: Int) {
+class DevhubGatewayTests(@param:LocalServerPort private val port: Int) {
     private val client = WebTestClient.bindToServer().baseUrl("http://127.0.0.1:$port")
         .defaultHeader(HttpHeaders.HOST, "$DEVHUB_HOST:$port")
         .build()
@@ -396,13 +398,143 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
     @Test
     fun `MCP and metadata never route from another host`() {
         for (host in listOf(PORTFOLIO_HOST, "other.youngwon.me")) {
-            for (path in listOf("/mcp", MCP_METADATA_PATH)) {
+            for (path in listOf("/mcp", MCP_METADATA_PATH, SCRUM_PATH, SCRUM_METADATA_PATH)) {
                 client.get().uri(path).header(HttpHeaders.HOST, host).headers { it.setBearerAuth(mcpToken()) }
                     .exchange().expectStatus().isNotFound
             }
         }
         assertThat(devhubRequest.get()).isNull()
         assertThat(portfolioRequest.get()).isNull()
+    }
+
+    @Test
+    fun `scrum MCP metadata points to the separate resource and shared authorization server`() {
+        for (method in listOf(HttpMethod.GET, HttpMethod.HEAD)) {
+            val response = client.method(method).uri(SCRUM_METADATA_PATH)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer ignored")
+                .header("X-User-Id", OWNER)
+                .header(MCP_SUBJECT_HEADER, OWNER).header(MCP_SCOPES_HEADER, SCRUM_SCOPES)
+                .exchange().expectStatus().isOk
+                .expectHeader().contentType(MediaType.APPLICATION_JSON)
+            if (method == HttpMethod.GET) {
+                response.expectBody().json(
+                    """{"resource":"$SCRUM_RESOURCE","authorization_servers":["$issuer"],"scopes_supported":["$SCRUM_READ","$SCRUM_WRITE"],"bearer_methods_supported":["header"]}""",
+                    JsonCompareMode.STRICT,
+                )
+            } else response.expectBody().isEmpty
+            assertThat(devhubRequest.get()).isEqualTo(Request(method.name(), SCRUM_METADATA_PATH))
+        }
+    }
+
+    @Test
+    fun `scrum MCP challenges missing credentials and invalid issuer audience expiry and signature`() {
+        client.post().uri(SCRUM_PATH).header(MCP_SUBJECT_HEADER, OWNER).header(MCP_SCOPES_HEADER, SCRUM_SCOPES)
+            .exchange().expectStatus().isUnauthorized
+            .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer $SCRUM_DISCOVERY_CHALLENGE")
+
+        val tokens = listOf(
+            mcpToken(),
+            token(audience = MCP_RESOURCE, roles = listOf("ADMIN"), scope = SCRUM_SCOPES),
+            token(roles = listOf("ADMIN"), scope = SCRUM_SCOPES),
+            token(audience = SCRUM_RESOURCE, additionalAudiences = listOf(MCP_RESOURCE), roles = listOf("ADMIN"), scope = SCRUM_SCOPES),
+            token(audience = "$SCRUM_RESOURCE/", roles = listOf("ADMIN"), scope = SCRUM_SCOPES),
+            token(audience = SCRUM_RESOURCE, issuer = "$issuer/other", roles = listOf("ADMIN"), scope = SCRUM_READ),
+            token(audience = SCRUM_RESOURCE, expiry = Instant.now().minusSeconds(3), roles = listOf("ADMIN"), scope = SCRUM_READ),
+            token(audience = SCRUM_RESOURCE, expiry = null, roles = listOf("ADMIN"), scope = SCRUM_READ),
+            token(audience = SCRUM_RESOURCE, subject = null, roles = listOf("ADMIN"), scope = SCRUM_READ),
+            token(audience = SCRUM_RESOURCE, roles = listOf("ADMIN"), scope = SCRUM_READ,
+                key = RSAKeyGenerator(2048).keyID(signingKey.keyID).generate()),
+        )
+        for (jwt in tokens) {
+            client.post().uri(SCRUM_PATH).headers { it.setBearerAuth(jwt) }
+                .exchange().expectStatus().isUnauthorized
+                .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\", $SCRUM_DISCOVERY_CHALLENGE")
+        }
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `scrum MCP requires an owner admin and dedicated space separated scopes`() {
+        for (jwt in listOf(scrumToken(subject = "google:other"), scrumToken(roles = listOf("USER")))) {
+            client.post().uri(SCRUM_PATH).headers { it.setBearerAuth(jwt) }
+                .header(MCP_SUBJECT_HEADER, OWNER).header(MCP_SCOPES_HEADER, SCRUM_SCOPES)
+                .exchange().expectStatus().isForbidden
+                .expectHeader().doesNotExist(HttpHeaders.WWW_AUTHENTICATE)
+        }
+        for (scope in listOf(null, SCRUM_WRITE, MCP_ALL_SCOPES, "$SCRUM_SCOPES $MCP_PUBLISH_SCOPE",
+            "$SCRUM_READ\t$SCRUM_WRITE", listOf(SCRUM_READ))) {
+            client.post().uri(SCRUM_PATH).headers { it.setBearerAuth(scrumToken(scope = scope)) }
+                .header(MCP_SCOPES_HEADER, SCRUM_SCOPES)
+                .exchange().expectStatus().isForbidden
+                .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", $SCRUM_CHALLENGE")
+        }
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `scrum MCP forwards only verified identity and granted scopes to the exact scrum path`() {
+        val body = """{"jsonrpc":"2.0","method":"tools/list","id":1}"""
+        for ((claim, forwarded) in mapOf(SCRUM_READ to SCRUM_READ, "$SCRUM_WRITE $SCRUM_READ" to SCRUM_SCOPES)) {
+            client.post().uri(SCRUM_PATH).headers { it.setBearerAuth(scrumToken(scope = claim)) }
+                .header(HttpHeaders.ORIGIN, MCP_ORIGIN)
+                .header("X-User-Id", "ignored")
+                .header(MCP_SUBJECT_HEADER.lowercase(), "google:other", OWNER)
+                .header(MCP_SCOPES_HEADER.lowercase(), SCRUM_SCOPES, MCP_ALL_SCOPES)
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .contentType(MediaType.APPLICATION_JSON).bodyValue(body)
+                .exchange().expectStatus().isOk
+                .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+                .expectBody().json("""{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}""")
+            assertThat(devhubRequest.get()).isEqualTo(Request("POST", SCRUM_PATH, body,
+                mcpSubjects = listOf(OWNER), mcpScopes = listOf(forwarded), mcpProtocolVersion = "2025-11-25"))
+        }
+
+        client.get().uri(SCRUM_PATH).headers { it.setBearerAuth(scrumToken()) }
+            .exchange().expectStatus().isEqualTo(405)
+            .expectHeader().valueEquals(HttpHeaders.ALLOW, "POST")
+        assertThat(devhubRequest.get()).isEqualTo(Request("GET", SCRUM_PATH,
+            mcpSubjects = listOf(OWNER), mcpScopes = listOf(SCRUM_READ)))
+    }
+
+    @Test
+    fun `scrum MCP tokens cannot fall back to draft MCP or REST and mixed draft scopes are rejected`() {
+        for (jwt in listOf(scrumToken(), scrumToken(scope = MCP_ALL_SCOPES))) {
+            client.post().uri("/mcp").headers { it.setBearerAuth(jwt) }
+                .exchange().expectStatus().isUnauthorized
+                .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\", $MCP_DISCOVERY_CHALLENGE")
+        }
+        client.post().uri("/mcp").headers { it.setBearerAuth(mcpToken(scope = "$MCP_ALL_SCOPES $SCRUM_WRITE")) }
+            .exchange().expectStatus().isForbidden
+            .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", $MCP_CHALLENGE")
+        client.get().uri("/api/workshop").headers { it.setBearerAuth(scrumToken(scope = SCRUM_SCOPES)) }
+            .exchange().expectStatus().isUnauthorized
+            .expectHeader().value(HttpHeaders.WWW_AUTHENTICATE) { assertThat(it).doesNotContain("resource_metadata") }
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @Test
+    fun `scrum MCP refuses unexpected origins and query credentials`() {
+        for (origins in listOf(listOf(ORIGIN), listOf(MCP_ORIGIN, MCP_ORIGIN))) {
+            client.post().uri(SCRUM_PATH).header(HttpHeaders.ORIGIN, *origins.toTypedArray())
+                .headers { it.setBearerAuth(scrumToken()) }
+                .exchange().expectStatus().isForbidden
+        }
+        client.post().uri("$SCRUM_PATH?access_token=synthetic").headers { it.setBearerAuth(scrumToken()) }
+            .exchange().expectStatus().isBadRequest
+            .expectHeader().valueEquals(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_request\", $SCRUM_CHALLENGE")
+        assertThat(devhubRequest.get()).isNull()
+    }
+
+    @ParameterizedTest
+    @CsvSource("POST,/mcp/scrum/", "POST,/mcp/scrum/tools", "POST,/mcp/%73crum", "POST,/mcp%2Fscrum",
+        "POST,/mcp//scrum", "POST,/mcp/scrum;fixture", "POST,/mcp/scrum/../scrum",
+        "DELETE,/mcp/scrum", "HEAD,/mcp/scrum", "POST,/.well-known/oauth-protected-resource/mcp/scrum",
+        "GET,/.well-known/oauth-protected-resource/mcp/scrum/", "GET,/.well-known/oauth-protected-resource/mcp/%73crum")
+    fun `scrum MCP forwards only the exact allowlisted paths and methods`(method: String, path: String) {
+        client.method(HttpMethod.valueOf(method)).uri(URI.create("http://127.0.0.1:$port$path"))
+            .headers { it.setBearerAuth(scrumToken()) }
+            .exchange().expectStatus().is4xxClientError
+        assertThat(devhubRequest.get()).isNull()
     }
 
     @Test
@@ -429,6 +561,9 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
 
     private fun mcpToken(subject: String = OWNER, roles: List<String> = listOf("ADMIN"), scope: Any? = MCP_READ_SCOPE) =
         token(subject = subject, audience = MCP_RESOURCE, roles = roles, scope = scope)
+
+    private fun scrumToken(subject: String = OWNER, roles: List<String> = listOf("ADMIN"), scope: Any? = SCRUM_READ) =
+        token(subject = subject, audience = SCRUM_RESOURCE, roles = roles, scope = scope)
 
     private fun token(
         subject: String? = OWNER,
@@ -470,18 +605,28 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
         private const val MCP_CHALLENGE = "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_READ_SCOPE\""
         private const val MCP_DISCOVERY_CHALLENGE =
             "resource_metadata=\"$MCP_ORIGIN$MCP_METADATA_PATH\", scope=\"$MCP_ALL_SCOPES\""
+        private const val SCRUM_PATH = "/mcp/scrum"
+        private const val SCRUM_RESOURCE = "$MCP_ORIGIN$SCRUM_PATH"
+        private const val SCRUM_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp/scrum"
+        private const val SCRUM_READ = "devhub:scrums:read"
+        private const val SCRUM_WRITE = "devhub:scrums:write"
+        private const val SCRUM_SCOPES = "$SCRUM_READ $SCRUM_WRITE"
+        private const val SCRUM_DISCOVERY_CHALLENGE =
+            "resource_metadata=\"$MCP_ORIGIN$SCRUM_METADATA_PATH\", scope=\"$SCRUM_SCOPES\""
+        private const val SCRUM_CHALLENGE = "resource_metadata=\"$MCP_ORIGIN$SCRUM_METADATA_PATH\", scope=\"$SCRUM_READ\""
+        private const val issuer = "https://auth.youngwon.me"
         private val signingKey = RSAKeyGenerator(2048).keyID("devhub-fixture").generate()
         private val devhubRequest = AtomicReference<Request?>()
         private val portfolioRequest = AtomicReference<Request?>()
         private val portfolio = fixture(portfolioRequest, true)
         private val devhub = fixture(devhubRequest, false)
-        private val issuer = "http://127.0.0.1:${portfolio.address.port}"
 
         @JvmStatic
         @DynamicPropertySource
         fun configure(registry: DynamicPropertyRegistry) {
             registry.add("gateway.auth.issuer-uri") { issuer }
-            registry.add("gateway.portfolio.base-url") { issuer }
+            registry.add("gateway.auth.jwk-set-uri") { "http://127.0.0.1:${portfolio.address.port}/oauth2/jwks" }
+            registry.add("gateway.portfolio.base-url") { "http://127.0.0.1:${portfolio.address.port}" }
             registry.add("gateway.devhub.base-url") { "http://127.0.0.1:${devhub.address.port}" }
             registry.add("gateway.devhub.mcp-owner-subject") { OWNER }
             registry.add("gateway.devhub.serendipity-client-key") { "" }
@@ -507,19 +652,21 @@ class DevhubGatewayTests(@LocalServerPort port: Int) {
                         exchange.requestHeaders.get(MCP_SUBJECT_HEADER).orEmpty(),
                         exchange.requestHeaders.get(MCP_SCOPES_HEADER).orEmpty(),
                         exchange.requestHeaders.getFirst("MCP-Protocol-Version")))
-                    if (exchange.requestURI.path == "/mcp" && exchange.requestMethod == "GET") {
+                    val isMcp = exchange.requestURI.path in listOf("/mcp", SCRUM_PATH)
+                    if (isMcp && exchange.requestMethod == "GET") {
                         exchange.responseHeaders.set(HttpHeaders.ALLOW, "POST")
                         exchange.respond(405, "")
                         return@createContext
                     }
                     val body = when (exchange.requestURI.path) {
                         MCP_METADATA_PATH -> """{"resource":"$MCP_RESOURCE","authorization_servers":["$issuer"],"scopes_supported":["$MCP_READ_SCOPE","$MCP_WRITE_SCOPE","$MCP_PUBLISH_SCOPE"],"bearer_methods_supported":["header"]}"""
-                        "/mcp" -> """{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"""
+                        SCRUM_METADATA_PATH -> """{"resource":"$SCRUM_RESOURCE","authorization_servers":["$issuer"],"scopes_supported":["$SCRUM_READ","$SCRUM_WRITE"],"bearer_methods_supported":["header"]}"""
+                        "/mcp", SCRUM_PATH -> """{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"""
                         "/api/summary" -> """{"recent":[{"id":42,"state":"completed"}]}"""
                         "/api/tasks" -> if (exchange.requestMethod == "GET") """[{"id":42,"messages":[{"content":"fixture-only"}]}]""" else "[]"
                         else -> "[]"
                     }
-                    exchange.respond(if (exchange.requestMethod == "POST" && exchange.requestURI.path != "/mcp") 202 else 200, body)
+                    exchange.respond(if (exchange.requestMethod == "POST" && !isMcp) 202 else 200, body)
                 }
                 start()
             }
@@ -557,6 +704,8 @@ class DevhubConfigurationTests {
         assertThatThrownBy { config(owner = "google: invalid") }.hasMessageContaining("DEVHUB_MCP_OWNER_SUBJECT")
         assertThatThrownBy { config(host = "other.youngwon.me", owner = "google:fixture") }.hasMessageContaining("DEVHUB_HOST")
         assertThatThrownBy { config(audience = "https://devhub-api.youngwon.me/mcp", owner = "google:fixture") }
+            .hasMessageContaining("REST audiences")
+        assertThatThrownBy { config(audience = "https://devhub-api.youngwon.me/mcp/scrum", owner = "google:fixture") }
             .hasMessageContaining("REST audiences")
     }
 }
